@@ -23,6 +23,9 @@ jobs:
             mingw-w64-clang-x86_64-vulkan-headers
             mingw-w64-clang-x86_64-vulkan-loader
             mingw-w64-clang-x86_64-shaderc
+            mingw-w64-clang-x86_64-spirv-headers
+            mingw-w64-clang-x86_64-spirv-tools
+            mingw-w64-clang-x86_64-glslang
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -732,11 +735,13 @@ jobs:
           set -euxo pipefail
           clang++ --version
           glslc --version
+          test -f /clang64/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake
           clang++ -std=c++17 -O2 recovery/tests/checkpoint_test.cpp -o checkpoint_test.exe
           ./checkpoint_test.exe checkpoint-test-data
           cmake -S src -B native-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_PREFIX_PATH="$(cygpath -m /clang64)" \
+            -DSPIRV-Headers_DIR="$(cygpath -m /clang64/share/cmake/SPIRV-Headers)" \
             -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF
           cmake --build native-build --target trellis-server --parallel 2
