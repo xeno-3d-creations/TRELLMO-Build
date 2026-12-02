@@ -729,16 +729,29 @@ jobs:
           git -C src/thirdparty/ggml apply --check "$p2"
           git -C src/thirdparty/ggml apply "$p2"
           python recovery/patches/apply_recovery.py src
-          # Ensure the global C getenv declaration is available under LLVM-MinGW.
+          # Repair missing C library declarations in all first-party native sources.
           python - <<'PYPORT'
           from pathlib import Path
-          p = Path('src/src/dinov3.cpp')
-          data = p.read_bytes()
-          assert b'getenv("TRELLIS_DBG_DINOV3_LAYERS")' in data, "Unexpected pinned DINOv3 source"
-          bom = b'\xef\xbb\xbf' if data.startswith(b'\xef\xbb\xbf') else b''
-          data = data[len(bom):]
-          p.write_bytes(bom + b'#include <stdlib.h>\n' + data)
-          print('Windows portability: added stdlib.h to dinov3.cpp')
+          import re
+          root = Path('src')
+          files = []
+          for directory in (root / 'src', root / 'include'):
+              for p in sorted(directory.rglob('*')):
+                  if not p.is_file() or p.suffix.lower() not in ('.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inl'):
+                      continue
+                  data = p.read_bytes()
+                  if not re.search(rb'\bgetenv\s*\(', data):
+                      continue
+                  # Use the C header so the global ::getenv declaration is available.
+                  if not re.search(rb'(?m)^(?:\xef\xbb\xbf)?[ 	]*#\s*include\s*<stdlib\.h>', data):
+                      bom = b'\xef\xbb\xbf' if data.startswith(b'\xef\xbb\xbf') else b''
+                      data = data[len(bom):]
+                      newline = b'\r\n' if b'\r\n' in data else b'\n'
+                      p.write_bytes(bom + b'#include <stdlib.h>' + newline + data)
+                  files.append(p.relative_to(root).as_posix())
+                  print('Windows getenv declaration:', p)
+          assert 'src/dinov3.cpp' in files and 'src/shape_decoder.cpp' in files, 'Unexpected pinned source layout'
+          print('Windows portability check complete:', len(files), 'source/header files')
           PYPORT
       - name: Test checkpoint storage and compile Windows native server
         shell: msys2 {0}
@@ -755,7 +768,7 @@ jobs:
             -DSPIRV-Headers_DIR="$(cygpath -m /clang64/share/cmake/SPIRV-Headers)" \
             -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF
-          cmake --build native-build --target trellis-server --parallel 2
+          cmake --build native-build --target trellis-server --parallel 2 -- -k 0
           mkdir -p candidate
           mapfile -t exes < <(find native-build -type f -name trellis-server.exe)
           test "${#exes[@]}" = 1
