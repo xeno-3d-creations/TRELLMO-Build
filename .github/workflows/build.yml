@@ -729,6 +729,17 @@ jobs:
           git -C src/thirdparty/ggml apply --check "$p2"
           git -C src/thirdparty/ggml apply "$p2"
           python recovery/patches/apply_recovery.py src
+          # Ensure the global C getenv declaration is available under LLVM-MinGW.
+          python - <<'PYPORT'
+          from pathlib import Path
+          p = Path('src/src/dinov3.cpp')
+          data = p.read_bytes()
+          assert b'getenv("TRELLIS_DBG_DINOV3_LAYERS")' in data, "Unexpected pinned DINOv3 source"
+          bom = b'\xef\xbb\xbf' if data.startswith(b'\xef\xbb\xbf') else b''
+          data = data[len(bom):]
+          p.write_bytes(bom + b'#include <stdlib.h>\n' + data)
+          print('Windows portability: added stdlib.h to dinov3.cpp')
+          PYPORT
       - name: Test checkpoint storage and compile Windows native server
         shell: msys2 {0}
         run: |
