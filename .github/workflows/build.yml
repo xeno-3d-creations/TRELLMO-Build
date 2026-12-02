@@ -751,6 +751,17 @@ jobs:
                   files.append(p.relative_to(root).as_posix())
                   print('Windows getenv declaration:', p)
           assert 'src/dinov3.cpp' in files and 'src/shape_decoder.cpp' in files, 'Unexpected pinned source layout'
+          # xatlas also uses the global C allocation and sorting functions.
+          p = root / 'thirdparty' / 'xatlas' / 'xatlas.cpp'
+          data = p.read_bytes()
+          assert all(re.search(rb'\b' + name + rb'\s*\(', data) for name in (b'realloc', b'free', b'qsort')), 'Unexpected xatlas source layout'
+          if not re.search(rb'(?m)^(?:\xef\xbb\xbf)?[ \t]*#\s*include\s*<stdlib\.h>', data):
+              bom = b'\xef\xbb\xbf' if data.startswith(b'\xef\xbb\xbf') else b''
+              data = data[len(bom):]
+              newline = b'\r\n' if b'\r\n' in data else b'\n'
+              p.write_bytes(bom + b'#include <stdlib.h>' + newline + data)
+          files.append(p.relative_to(root).as_posix())
+          print('Windows xatlas allocation/sort declarations:', p)
           print('Windows portability check complete:', len(files), 'source/header files')
           PYPORT
       - name: Test checkpoint storage and compile Windows native server
