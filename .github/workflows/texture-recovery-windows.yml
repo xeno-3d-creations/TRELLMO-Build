@@ -710,6 +710,8 @@ jobs:
           git -C src/thirdparty/ggml apply --check "$p2"
           git -C src/thirdparty/ggml apply "$p2"
           python recovery/patches/apply_recovery.py src
+          # Newer MinGW headers no longer provide getenv via indirect includes.
+          sed -i '1i#include <cstdlib>' src/src/dinov3.cpp
       - name: Test checkpoint storage and compile Windows native server
         shell: msys2 {0}
         run: |
