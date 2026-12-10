@@ -1,0 +1,834 @@
+name: TRELLMO MV front geometry refinement candidate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout existing TRELLMO build repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up LLVM-MinGW Windows environment
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          path-type: inherit
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-vulkan-headers
+            mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-shaderc
+            mingw-w64-clang-x86_64-spirv-headers
+            mingw-w64-clang-x86_64-spirv-tools
+            mingw-w64-clang-x86_64-glslang
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache: false
+      - name: Recover exact earlier source payload and write new native patches
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          mkdir -p repair
+          python - <<'PYBASE'
+          import base64, hashlib, io, re, subprocess, zipfile
+          from pathlib import Path
+          # This is the verified recovery workflow in TRELLMO-Build, NOT a random latest release.
+          blob = '2f7f3f7ed99a23184a96bd578f539cf9277f0043'
+          try:
+              original = subprocess.check_output(['git','cat-file','blob',blob]).decode('utf-8')
+          except subprocess.CalledProcessError:
+              original = Path('.github/workflows/build.yml').read_text(encoding='utf-8')
+          parts = re.findall(r"\$part = @'\s*\n([\s\S]*?)\n\s*'@", original)
+          assert len(parts)==5, 'Original recovery workflow must contain the five archived source segments.'
+          data=base64.b64decode(''.join(re.sub(r'\s+','',p) for p in parts),validate=True)
+          assert hashlib.sha256(data).hexdigest()=='18a87047d49aff1c2c3ef96f70d74dddcb9be20d4ed11d1c209804a4aab97502', 'Original recovery payload checksum mismatch. Stop; do not substitute another build.'
+          with zipfile.ZipFile(io.BytesIO(data)) as z:
+              z.extractall('recovery')
+          print('Original recovery payload verified.')
+          PYBASE
+          cat > repair/patch_trellmo.py <<'TRELLMO_FILE_0_END'
+          #!/usr/bin/env python3
+          """Apply only the shared Pixal3D LR-budget fallback and MV request settings.
+          Target: the user's pinned TRELLMO recovery source, AFTER its existing patches.
+          Fail closed if the expected source layout has changed. No executable swapping.
+          """
+          from pathlib import Path
+          import argparse
+          import re
+          import sys
+          
+          MARKER = 'TRELLMO_NATIVE_LR_BUDGET_FALLBACK_V1'
+          
+          
+          def once(s, old, new, name):
+              n = s.count(old)
+              if n != 1:
+                  raise ValueError(f'{name}: expected one exact anchor, found {n}')
+              return s.replace(old, new, 1)
+          
+          
+          def patch_cli(source):
+              start = source.index('int trellis_run_mv(const trellis::TrellisParams& cfg) {')
+              # This function handles posed Pixal3D SV and MV with their respective weights.
+              # Never modify the unrelated original TRELLIS.2 path below it.
+              end = source.index('int trellis_run(', start) if 'int trellis_run(' in source[start:] else len(source)
+              s = source[start:end]
+              if MARKER in s:
+                  raise ValueError('CLI already patched; start from clean recovery sources')
+              s = once(s, '    int hr_res = cfg.hr_res;\n    int grid = hr_res / 16;\n',
+                       '    // '+MARKER+'\n    bool lr_budget_fallback = false;\n    int hr_res = cfg.hr_res;\n    int grid = hr_res / 16;\n', 'shared LR state')
+              old = '''            if (limited && tokens > budget && hr_res == min_limited_resolution) {
+                          throw std::runtime_error("Refinement at 768 still needs " + std::to_string(tokens) +
+                              " tokens; configured budget is " + std::to_string(budget) + ". No HR graph submitted.");
+                      }'''
+              new = '''            if (limited && tokens > budget && hr_res == min_limited_resolution) {
+                          // Keep the full completed 512 SLAT. Do not truncate or crop tokens,
+                          // rerun sparse/LR, switch models, or submit a high-resolution graph.
+                          printf("      [TRELLMO NATIVE] %s budget: %d > %d at %d; retaining complete 512 shape (%zu tokens).\\n",
+                                 cfg.pixal3d_weights.c_str(), tokens, budget, hr_res, coords.size());
+                          lr_budget_fallback = true;
+                          break;
+                      }'''
+              s = once(s, old, new, '768 budget failure')
+              s = once(s, '''        if (limited) {
+                      printf("      Vulkan refinement: requested %d, effective %d, %zu / %d tokens\\n",''',
+                       '''        if (lr_budget_fallback) {
+                      hr_res = 512;
+                      grid = 32;
+                      shc = std::move(coords);
+                      slat_norm = std::move(lr_norm);
+                      slat_dn = std::move(lr_dn);
+                      if (shc.empty() || slat_norm.size() != shc.size() * 32 ||
+                          slat_dn.size() != shc.size() * 32) {
+                          throw std::runtime_error("Invalid retained 512 shape latents");
+                      }
+                      printf("      [TRELLMO NATIVE] effective=512, grid=32, tokens=%zu, texture=%s; no HR graph submitted.\\n",
+                             shc.size(), do_tex ? "requested" : "disabled");
+                      cond_lap("budget fallback: retain LR shape");
+                      cond_stage_begin();
+                  } else {
+                  if (limited) {
+                      printf("      Vulkan refinement: requested %d, effective %d, %zu / %d tokens\\n",''', 'skip the HR conditioning and sampler')
+              s = once(s, '''    } else {
+                  shc = std::move(coords);
+                  slat_dn = std::move(lr_dn);
+              }''', '''        } // end normal HR refinement; the LR fallback bypasses every HR graph
+              } else {
+                  shc = std::move(coords);
+                  slat_norm = std::move(lr_norm);
+                  slat_dn = std::move(lr_dn);
+              }''', 'close HR-only scope')
+              # The existing texture path takes N, grid, shc, slat_norm, and so.subs.
+              # It already uses W.tex and the entire views1024 set for the selected SV/MV
+              # model. Keeping it unchanged preserves its normal conditioning and export.
+              s = once(s, '    const int RES = hr_res;\n', '''    const int RES = hr_res;
+              if (lr_budget_fallback && do_tex) {
+                  printf("      [TRELLMO NATIVE] texturing retained 512 shape with %s weights and all %d input view(s).\\n",
+                         cfg.pixal3d_weights.c_str(), V);
+              }
+          ''', 'texture continuation')
+              if 'W.tex' not in s or 'views1024' not in s or 'slat_norm[' not in s:
+                  raise ValueError('Unexpected texture stage: no standard Pixal3D conditioning found')
+              return source[:start] + s + source[end:]
+          
+          
+          def patch_server(source):
+              begin = source.index('svr.Post("/generate-mv",')
+              end = source.index('svr.Post("/generate-trellis2-mv",', begin)
+              s = source[begin:end]
+              if 'p.pixal3d_weights = "mv";' not in s or 'load_views_metadata' not in s:
+                  raise ValueError('Unexpected native MV handler; refusing to replace route')
+              # Retain native posed-view staging, camera-to-world metadata, and validation.
+              # Never introduce MoGe, view merging, SV rerouting, or mesh deformation.
+              if 'p.sv_refinement_tokens' not in s:
+                  anchor = '        p.pixal3d_weights_set = true;\n'
+                  addition = '''        // TRELLMO native MV: explicit budget uses the same shared cascade as SV.
+                  // Zero retains the original upstream resolution rules.
+                  double refinement_tokens = p.sv_refinement_tokens;
+                  std::string settings_error;
+                  if (!read_setting(req, "refinement_tokens", 0, 49152, true,
+                                    refinement_tokens, settings_error)) {
+                      set_error(res, 400, settings_error); return;
+                  }
+                  p.sv_refinement_tokens = static_cast<int>(refinement_tokens);
+          '''
+                  s = once(s, anchor, anchor + addition, 'native MV budget parser')
+              if 'read_stage(req, "steps_ss"' not in s:
+                  anchor = '        p.pixal3d_weights_set = true;\n'
+                  addition = '''        std::string mv_stage_error;
+                  if (!read_stage(req, "steps_ss", "ss", p.sparse, mv_stage_error) ||
+                      !read_stage(req, "steps_shape", "shape", p.shape, mv_stage_error) ||
+                      !read_stage(req, "steps_texture", "tex", p.tex_sampler, mv_stage_error)) {
+                      set_error(res, 400, mv_stage_error); return;
+                  }
+                  if (req.has_file("seed")) p.fixed_seed = true;
+          '''
+                  s = once(s, anchor, anchor + addition, 'native MV sampler parser')
+              return source[:begin] + s + source[end:]
+          
+          
+          def apply(root):
+              cli = root / 'src' / 'trellis_cli.cpp'
+              server = root / 'src' / 'trellis-server.cpp'
+              a, b = cli.read_text(encoding='utf-8'), server.read_text(encoding='utf-8')
+              # Compute and validate both changes before writing either file.
+              aa, bb = patch_cli(a), patch_server(b)
+              if aa == a:
+                  raise ValueError('No native source change')
+              for p, data in ((cli, aa), (server, bb)):
+                  p.write_text(data, encoding='utf-8', newline='\n')
+              print('Changed native C++: shared SV/MV fallback; retained native posed MV handler.')
+          
+          if __name__ == '__main__':
+              p = argparse.ArgumentParser(description=__doc__)
+              p.add_argument('root', type=Path, help='Pinned pixal3d.cpp checkout after recovery patches')
+              args = p.parse_args()
+              try:
+                  apply(args.root)
+              except (ValueError, OSError) as e:
+                  print('PATCH NOT APPLIED:', e, file=sys.stderr)
+                  sys.exit(1)
+          TRELLMO_FILE_0_END
+          cat > repair/patch_mv.py <<'TRELLMO_FILE_1_END'
+          """Second-stage source patch, applied AFTER patch_trellmo.py on pinned recovery source."""
+          from pathlib import Path
+          import sys, re, shutil
+          from patch_trellmo import once
+          root=Path(sys.argv[1]); recovery=Path(sys.argv[2]); here=Path(__file__).resolve().parent
+          cli=root/'src/trellis_cli.cpp'; server=root/'src/trellis-server.cpp'; adapter=recovery/'adapter/main.go'
+          s=cli.read_text(encoding='utf-8')
+          s=once(s,'#include "trellmo_checkpoint.h"','#include "trellmo_checkpoint.h"\n#include "mv_consistency.h"','guard include')
+          s=once(s,'                           float& mesh_scale) {\n    trellis::TransformsFile tf;', '                           float& mesh_scale, std::vector<trellmo_mv_consistency::Matte>& mattes) {\n    trellis::TransformsFile tf;', 'matte argument')
+          s=once(s,'    v512.clear(); v1024.clear();','    v512.clear(); v1024.clear(); mattes.clear();','new matte collection')
+          s=once(s,'        trellis::Pixal3dView a{}, b{};',r'''        // Use the exact same resized RGBA raster that native conditioning consumes.
+                  if (cfg.pixal3d_weights == "mv") {
+                      std::vector<unsigned char> rs(512u*512u*4u);
+                      stbir_resize_uint8(rgba.data(), W, H, 0, rs.data(), 512, 512, 0, 4);
+                      trellmo_mv_consistency::Matte matte(512u*512u);
+                      for (size_t k=0;k<matte.size();++k) matte[k]=rs[k*4+3];
+                      mattes.push_back(std::move(matte));
+                      printf("      [TRELLMO VIEW] %d %s %dx%d fov=%.6f camera=(%.5f,%.5f,%.5f)\n",
+                             i, fr.file_path.c_str(), W,H,(double)fov,(double)fr.transform_matrix[3],
+                             (double)fr.transform_matrix[7],(double)fr.transform_matrix[11]);
+                  }
+                  trellis::Pixal3dView a{}, b{};''','capture actual alpha')
+          s=once(s,'    if (!mv_load_views(cfg, views512, views1024, mesh_scale)) return 1;', '    std::vector<trellmo_mv_consistency::Matte> mattes;\n    if (!mv_load_views(cfg, views512, views1024, mesh_scale, mattes)) return 1;','matte call')
+          s=once(s,'    printf("      V=%d views, mesh_scale=%.4f\\n", V, mesh_scale);',r'''    printf("      V=%d views, mesh_scale=%.4f\n", V, mesh_scale);
+              // MV always keeps all original image/pose pairs. No external camera estimation.
+              const char* guard_setting = getenv("TRELLMO_MV_MATTE_GUARD");
+              const bool mv_matte_guard = cfg.pixal3d_weights == "mv" &&
+                  (!guard_setting || std::string(guard_setting) != "0");
+              printf("      [TRELLMO BUILD] native-mv-consistency-lr-fallback-upstream-14210503 matte_guard=%d\n", (int)mv_matte_guard);''','build marker')
+          # Restrict changes to shared Pixal3D pipeline (not TRELLIS.2 paths).
+          a=s.index('int trellis_run_mv(const trellis::TrellisParams& cfg) {'); b=s.index('int trellis_run(',a)
+          body=s[a:b]
+          body=once(body,'    if (coords.empty()) { fprintf(stderr, "no voxels produced\\n"); return 1; }',r'''    if (coords.empty()) { fprintf(stderr, "no voxels produced\n"); return 1; }
+              if (mv_matte_guard) trellmo_mv_consistency::filter(coords,views512,mattes,32,mesh_scale,"LR");''','LR silhouette support')
+          # Apply AFTER budget selection; never trim tokens to evade the budget.
+          body=once(body,'        grid = hr_res / 16;\n        cond_lap("quantize res512 -> grid (std::set)");',r'''        grid = hr_res / 16;
+                  if (mv_matte_guard) trellmo_mv_consistency::filter(shc,views512,mattes,grid,mesh_scale,"HR");
+                  cond_lap("quantize res512 -> grid (std::set)");''','HR silhouette support')
+          s=s[:a]+body+s[b:]
+          # Validate exact count and unique staged destinations; case-insensitive Windows filename check.
+          t=server.read_text(encoding='utf-8'); a=t.index('svr.Post("/generate-mv",'); b=t.index('svr.Post("/generate-trellis2-mv",',a); mv=t[a:b]
+          mv=once(mv,'            int staged_views = 0;','            int staged_views = 0;\n            std::set<std::string> staged_names;','unique upload destinations')
+          mv=once(mv,'                    if (!write_file_bytes(dst.string(), upload.content)) {',r'''                    std::string key = dst.lexically_normal().generic_string();
+                              std::transform(key.begin(),key.end(),key.begin(),[](unsigned char c){return (char)std::tolower(c);});
+                              if (!staged_names.insert(key).second) {
+                                  staged_ok = false;
+                                  error_message = "duplicate multiview upload filename: " + upload.filename;
+                                  break;
+                              }
+                              if (!write_file_bytes(dst.string(), upload.content)) {''','reject overwrites')
+          mv=once(mv,'                if (!has_transforms && p.num_views_set',r'''                if ((int)probe.frames.size() != staged_views ||
+                              (p.num_views_set && p.num_views != staged_views)) {
+                              std::filesystem::remove_all(view_dir, ec);
+                              cleanup_outputs(stem);
+                              set_error(res, 400, "MV image count, camera frame count and num_views must agree");
+                              return;
+                          }
+                          std::set<std::string> frame_names;
+                          for (const auto& fr : probe.frames) {
+                              std::string name = std::filesystem::path(fr.file_path).lexically_normal().generic_string();
+                              std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return (char)std::tolower(c);});
+                              if (!frame_names.insert(name).second) {
+                                  std::filesystem::remove_all(view_dir, ec); cleanup_outputs(stem);
+                                  set_error(res, 400, "MV transforms reuse an image filename"); return;
+                              }
+                          }
+                          if (!has_transforms && p.num_views_set''','verify one frame per image')
+          t=t[:a]+mv+t[b:]; t='#include <set>\n#include <algorithm>\n#include <cctype>\n'+t
+          # Preserve the recovery controller and its hash check. Replace only its obsolete MV-field stripping.
+          g=adapter.read_text(encoding='utf-8')
+          old='''		// The supplied native MV handler does not read the SV sampler fields.
+          		if val("steps_ss") != "" || val("steps_shape") != "" || val("steps_texture") != "" {
+          			log.Printf("[MV] Native build uses its 12/12/12 defaults; per-request MV sampler overrides are not implemented in supplied binary")
+          		}
+          		for _, k := range []string{"steps_ss", "steps_shape", "steps_texture"} {
+          			del(k)
+          		}
+          		log.Printf("[MV] resolution=%s; attention/MLP 64 MiB requests inherited by same native worker", val("resolution"))'''
+          new='''		var v, source string
+          		var e error
+          		if _, ok := fields["refinement_tokens"]; ok {
+          			v, e = validBudget(val("refinement_tokens"))
+          			source = "request"
+          		} else {
+          			v, e = budget()
+          			source = "settings file"
+          		}
+          		if e != nil { return false, e }
+          		set("refinement_tokens", v)
+          		// Only SV can use camera estimation. Native MV receives original images and poses.
+          		del("moge")
+          		del("camera")
+          		log.Printf("[MV] resolution=%s refinement_tokens=%s source=%s steps=%s/%s/%s MoGe=0", val("resolution"), v, source, val("steps_ss"), val("steps_shape"), val("steps_texture"))'''
+          g=once(g,old,new,'native MV adapter')
+          # Existing adapter regression test expected the old behaviour. Update that expectation only.
+          test=recovery/'adapter/main_test.go'; u=test.read_text(encoding='utf-8')
+          u=once(u,'out["steps_ss"] != "" || out["refinement_tokens"] != ""','out["steps_ss"] != "5" || out["refinement_tokens"] != "4096"','adapter test expectations')
+          # Preserve the earlier recovery guard for both families in HR, and request scope for MV.
+          s=s.replace('hr_refinement && cfg.pixal3d_weights == "sv"','hr_refinement')
+          # Scope is only enabled for explicitly seeded MV (existing recovery validates checkpoint files).
+          anchor='''            fprintf(stderr,
+                              "[trellis-server] generate-mv: %d staged views'''
+          t=once(t,anchor,'''            trellmo_recovery::RequestScope checkpoint_scope(p.fixed_seed ? req.get_header_value("X-TRELLMO-Checkpoint") : std::string{}, req.get_header_value("X-TRELLMO-Checkpoint-Replay") == "1");
+          '''+anchor,'MV checkpoint scope')
+          # All transformations validated before writing.
+          for p,data in [(cli,s),(server,t),(adapter,g),(test,u)]: p.write_text(data,encoding='utf-8',newline='\n')
+          shutil.copyfile(here/'mv_consistency.h',root/'src/mv_consistency.h')
+          print('Native MV matte guard, request validation, MV sampler/budget forwarding and shared HR guard applied.')
+          TRELLMO_FILE_1_END
+          cat > repair/mv_consistency.h <<'TRELLMO_FILE_2_END'
+          #pragma once
+          // Conservative matte support guard. Uses the identical projection convention as Pixal3D conditioning.
+          #include <algorithm>
+          #include <array>
+          #include <cmath>
+          #include <cstdio>
+          #include <vector>
+          #include "proj_grid.h"
+          
+          namespace trellmo_mv_consistency {
+          constexpr int S = 512;
+          using Coord = std::array<int,3>;
+          using Matte = std::vector<unsigned char>;
+          
+          inline std::vector<int> integral(const Matte& alpha) {
+              std::vector<int> ii((S+1)*(S+1),0);
+              for (int y=0;y<S;++y) {
+                  int row=0;
+                  for (int x=0;x<S;++x) {
+                      row += alpha[y*S+x] > 16;
+                      ii[(y+1)*(S+1)+x+1] = ii[y*(S+1)+x+1]+row;
+                  }
+              }
+              return ii;
+          }
+          inline bool supported(const std::vector<int>& ii, int x, int y, int margin) {
+              int x0=std::max(0,x-margin), x1=std::min(S,x+margin+1);
+              int y0=std::max(0,y-margin), y1=std::min(S,y+margin+1);
+              return ii[y1*(S+1)+x1]-ii[y0*(S+1)+x1]-ii[y1*(S+1)+x0]+ii[y0*(S+1)+x0]>0;
+          }
+          // No single view can remove a token. Require at least two contradicting distinct
+          // camera directions. Never partially apply a large or empty rejection set.
+          inline size_t commit(std::vector<Coord>& coords,const std::vector<unsigned char>& votes) {
+              if (votes.size()!=coords.size() || coords.empty()) return 0;
+              size_t reject=0;
+              for(auto v:votes) if(v>=2) ++reject;
+              if(!reject || reject==coords.size() || reject*100>coords.size()*8) return 0;
+              std::vector<Coord> kept; kept.reserve(coords.size()-reject);
+              for(size_t i=0;i<coords.size();++i) if(votes[i]<2) kept.push_back(coords[i]);
+              coords.swap(kept);
+              return reject;
+          }
+          // Camera and view type is deliberately templated so no modification to the
+          // existing Pixal3dView structure or device conditioning is required.
+          template<class View>
+          inline void filter(std::vector<Coord>& coords, const std::vector<View>& views,
+                             const std::vector<Matte>& masks,int grid,float mesh_scale,const char* stage) {
+              const size_t V=views.size();
+              if(V<3 || V!=masks.size() || coords.empty() || grid<2 || grid>96 ||
+                 !std::isfinite(mesh_scale) || mesh_scale<=0) return;
+              std::vector<float> c2w(V*16);
+              for(size_t v=0;v<V;++v) {
+                  if(masks[v].size()!=S*S) return;
+                  std::copy(views[v].c2w,views[v].c2w+16,c2w.begin()+v*16);
+              }
+              const float distance=std::sqrt(c2w[3]*c2w[3]+c2w[7]*c2w[7]+c2w[11]*c2w[11]);
+              std::vector<float> calc;
+              trellis::mv_calc_mats(c2w.data(),(int)V,distance,calc);
+              std::vector<unsigned char> votes(coords.size(),0);
+              std::vector<std::array<float,3>> used;
+              // Wide safety margin protects fingers and normal matte inaccuracies.
+              const int margin=std::max(12,(int)std::ceil(1.5*S/grid));
+              for(size_t v=0;v<V;++v) {
+                  auto ii=integral(masks[v]);
+                  // Do not carve on near-empty or near-opaque/bad masks.
+                  if(ii.back()<S*S/100 || ii.back()>S*S*95/100) continue;
+                  const float* m=calc.data()+v*16;
+                  float d=std::sqrt(m[3]*m[3]+m[7]*m[7]+m[11]*m[11]);
+                  if(!std::isfinite(d)||d<=0) continue;
+                  std::array<float,3> dir{m[3]/d,m[7]/d,m[11]/d};
+                  bool duplicate=false;
+                  for(auto p:used) if(p[0]*dir[0]+p[1]*dir[1]+p[2]*dir[2]>0.9659f) duplicate=true;
+                  if(duplicate) continue; // adjacent views within 15 degrees count once
+                  used.push_back(dir);
+                  trellis::Camera cam{}; cam.has_c2w=true; cam.mesh_scale=mesh_scale; cam.fov_x=views[v].fov_x;
+                  std::copy(m,m+16,cam.c2w);
+                  std::vector<float> pix,norm;
+                  std::vector<uint8_t> valid;
+                  trellis::proj_grid_project(grid,S,cam,pix,norm,valid);
+                  for(size_t i=0;i<coords.size();++i) {
+                      auto c=coords[i];
+                      if(c[0]<0||c[1]<0||c[2]<0||c[0]>=grid||c[1]>=grid||c[2]>=grid) continue;
+                      size_t k=((size_t)c[0]*grid+c[1])*grid+c[2];
+                      if(k>=valid.size() || !valid[k]) continue; // out of frame is unknown, not background
+                      float px=pix[2*k],py=pix[2*k+1];
+                      if(!std::isfinite(px)||!std::isfinite(py)) continue;
+                      if(!supported(ii,(int)px,(int)py,margin) && votes[i]<2) ++votes[i];
+                  }
+              }
+              size_t rejected=0;
+              for(auto v:votes) if(v>=2) ++rejected;
+              const size_t before=coords.size();
+              const size_t removed=commit(coords,votes);
+              printf("      [TRELLMO MV MATTE] %s grid=%d distinct_views=%zu before=%zu contradicted=%zu removed=%zu%s\n",
+                     stage,grid,used.size(),before,rejected,removed,(rejected&&!removed)?" (safety cap: original retained)":"");
+          }
+          }
+          TRELLMO_FILE_2_END
+          cat > repair/test_patch.py <<'TRELLMO_FILE_3_END'
+          """Exercise the actual source transformation and compile a small C++ branch harness.
+          No inference or GPU testing. Fixture is intentionally not a complete upstream source file.
+          """
+          import shutil
+          import os
+          import subprocess
+          import tempfile
+          import unittest
+          from pathlib import Path
+          from patch_trellmo import patch_cli, patch_server, MARKER
+          
+          CLI = r'''
+          #include <vector>
+          #include <array>
+          #include <string>
+          #include <stdexcept>
+          #include <utility>
+          #include <cstdio>
+          #include <cassert>
+          using namespace std;
+          namespace trellis {struct TrellisParams{int hr_res=1024; int sv_refinement_tokens=8333; int max_tokens=50000; bool cascade=true; string pixal3d_weights="mv";};}
+          int n_hr=0,n_tex=0, effective=0, expected_shape=0, actual_shape=0;
+          bool texture_seen=false;
+          int requested_tokens=11549;
+          int trellis_run_mv(const trellis::TrellisParams& cfg) {
+              bool do_tex=true;
+              int V=cfg.pixal3d_weights=="mv"?4:1;
+              vector<array<int,3>> coords(7);
+              vector<float> lr_norm(7*32, 2.0f),lr_dn(7*32, 4.0f);
+              auto cond_lap=[](const char*){};
+              auto cond_stage_begin=[](){};
+              int hr_res = cfg.hr_res;
+              int grid = hr_res / 16;
+              vector<std::array<int,3>> shc;
+              vector<float> slat_norm, slat_dn;
+              if (cfg.cascade) {
+                  const bool limited = cfg.sv_refinement_tokens > 0;
+                  const int budget = limited ? cfg.sv_refinement_tokens : cfg.max_tokens;
+                  constexpr int min_limited_resolution = 768;
+                  for (;;) {
+                      const int tokens = requested_tokens;
+                      if (limited && tokens > budget && hr_res == min_limited_resolution) {
+                          throw std::runtime_error("Refinement at 768 still needs " + std::to_string(tokens) +
+                              " tokens; configured budget is " + std::to_string(budget) + ". No HR graph submitted.");
+                      }
+                      if (limited ? tokens <= budget : (tokens < budget || hr_res == 1024)) {
+                          shc.resize(tokens);
+                          break;
+                      }
+                      hr_res -= 128;
+                  }
+                  if (limited) {
+                      printf("      Vulkan refinement: requested %d, effective %d, %zu / %d tokens\n",
+                             cfg.hr_res, hr_res, shc.size(), budget);
+                  }
+                  grid = hr_res / 16;
+                  ++n_hr;
+                  slat_norm.resize(shc.size()*32,9.0f);
+                  slat_dn.resize(shc.size()*32,18.0f);
+              } else {
+                  shc = std::move(coords);
+                  slat_dn = std::move(lr_dn);
+              }
+              const int N = (int)shc.size();
+              const int RES = hr_res;
+              effective=RES;
+              actual_shape=N;
+              struct {int tex=1;} W;
+              vector<int> views1024(V);
+              if(do_tex){
+                  ++n_tex;
+                  assert(grid==RES/16);
+                  assert(slat_norm.size()==shc.size()*32);
+                  assert(slat_dn.size()==shc.size()*32);
+                  texture_seen= W.tex==1 && (int)views1024.size()==V && slat_norm[0]==(RES==512?2:9);
+              }
+              return 0;
+          }
+          int trellis_run(const trellis::TrellisParams& cfg){return trellis_run_mv(cfg);}
+          int main(){
+              trellis::TrellisParams p;
+              for(auto mode:{"sv","mv"}){
+                  p.pixal3d_weights=mode;
+                  for(auto res:{1024,1536}){
+                      p.hr_res=res;
+                      p.sv_refinement_tokens=8333;
+                      requested_tokens=11549;
+                      n_hr=n_tex=0; texture_seen=false;
+                      assert(trellis_run_mv(p)==0);
+                      assert(effective==512 && n_hr==0 && n_tex==1 && actual_shape==7 && texture_seen);
+                      requested_tokens=8333; n_hr=n_tex=0; texture_seen=false;
+                      assert(trellis_run_mv(p)==0);
+                      assert(effective==res && n_hr==1 && n_tex==1 && texture_seen);
+                  }
+              }
+              p.hr_res=1024; p.sv_refinement_tokens=0; requested_tokens=55000; n_hr=n_tex=0;
+              assert(trellis_run_mv(p)==0 && effective==1024 && n_hr==1 && n_tex==1);
+          }
+          '''
+          SERVER='''svr.Post("/generate-mv", [&](const httplib::Request& req, httplib::Response& res) {
+                  p.pixal3d_weights = "mv";
+                  p.pixal3d_weights_set = true;
+                  load_views_metadata(p.views);
+              });
+              svr.Post("/generate-trellis2-mv", other);'''
+          
+          class Test(unittest.TestCase):
+              def test_exact_edit(self):
+                  patched=patch_cli(CLI)
+                  self.assertIn(MARKER,patched)
+                  self.assertNotIn('Refinement at 768 still needs',patched)
+                  self.assertIn('slat_norm = std::move(lr_norm)',patched)
+                  with self.assertRaises(ValueError): patch_cli(patched)
+                  with self.assertRaises(ValueError): patch_cli(CLI.replace('min_limited_resolution) {','other) {'))
+              def test_handler(self):
+                  out=patch_server(SERVER)
+                  self.assertIn('p.sv_refinement_tokens = static_cast<int>(refinement_tokens)',out)
+                  self.assertIn('p.pixal3d_weights = "mv";',out)
+                  self.assertIn('load_views_metadata(p.views)',out)
+                  self.assertIn('read_stage(req, "steps_texture"',out)
+                  self.assertEqual(out,patch_server(out))
+              def test_compiled_harness(self):
+                  compiler=shutil.which('c++') or shutil.which('clang++')
+                  self.assertIsNotNone(compiler,'C++ compiler required')
+                  with tempfile.TemporaryDirectory() as d:
+                      p=Path(d)/'fixture.cpp'; p.write_text(patch_cli(CLI))
+                      exe=Path(d)/('fixture.exe' if os.name=='nt' else 'fixture')
+                      subprocess.run([compiler,'-std=c++17','-O2',str(p),'-o',str(exe)],check=True)
+                      subprocess.run([str(exe)],check=True,capture_output=True)
+          
+          if __name__=='__main__': unittest.main(verbosity=2)
+          TRELLMO_FILE_3_END
+          cat > repair/test_matte.cpp <<'TRELLMO_FILE_4_END'
+          #include "mv_consistency.h"
+          #include <cassert>
+          int main() {
+              using namespace trellmo_mv_consistency;
+              Matte m(S*S,0); m[256*S+256]=255;
+              auto ii=integral(m);
+              assert(supported(ii,256,256,0));
+              assert(supported(ii,250,250,6));
+              assert(!supported(ii,249,249,6));
+              assert(!supported(ii,0,0,12));
+              std::vector<Coord> coords;
+              for(int i=0;i<100;++i) coords.push_back({i,0,0});
+              auto original=coords;
+              std::vector<unsigned char> votes(100,0);
+              votes[2]=1; votes[3]=2; votes[7]=2;
+              assert(commit(coords,votes)==2);
+              assert(coords.size()==98 && coords[2][0]==2 && coords[3][0]==4);
+              coords=original; votes.assign(100,2);
+              assert(commit(coords,votes)==0 && coords==original);
+              votes.assign(100,0); for(int i=0;i<9;++i) votes[i]=2;
+              assert(commit(coords,votes)==0 && coords==original);
+              votes[8]=0; assert(commit(coords,votes)==8 && coords.size()==92);
+          }
+          TRELLMO_FILE_4_END
+      - name: Fetch pinned native source and apply all recovery and new patches
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          base=142105033299568be2e889f55a4f36cef3723e7b
+          ggml=737e88f25d4f62254f3b7a726fd9663036cc94da
+          git init src
+          git -C src remote add origin https://github.com/raven38/pixal3d.cpp.git
+          git -C src fetch --depth 1 origin "$base"
+          git -C src checkout --detach FETCH_HEAD
+          test "$(git -C src rev-parse HEAD)" = "$base"
+          git -C src submodule update --init --recursive --depth 1
+          if [ "$(git -C src/thirdparty/ggml rev-parse HEAD)" != "$ggml" ]; then
+            git -C src/thirdparty/ggml fetch --depth 1 origin "$ggml"
+            git -C src/thirdparty/ggml checkout --detach "$ggml"
+          fi
+          test "$(git -C src/thirdparty/ggml rev-parse HEAD)" = "$ggml"
+          p1="$PWD/recovery/patches/native-server.patch"
+          p2="$PWD/recovery/patches/ggml-vulkan-pacing.patch"
+          git -C src apply --check "$p1"
+          git -C src apply "$p1"
+          git -C src/thirdparty/ggml apply --check "$p2"
+          git -C src/thirdparty/ggml apply "$p2"
+          python recovery/patches/apply_recovery.py src
+          python repair/patch_trellmo.py src
+          python repair/patch_mv.py src recovery
+          cat > repair/patch_front_detail.py <<'PYFRONT'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          def once(s,a,b):
+              if s.count(a)!=1: raise RuntimeError("Expected exactly one anchor: "+a[:100]+" found "+str(s.count(a)))
+              return s.replace(a,b,1)
+          h=root/'include/pixal3d_cond.h'
+          g=root/'src/pixal3d_cond_gpu.cpp'
+          c=root/'src/trellis_cli.cpp'
+          hs=h.read_text(encoding='utf-8')
+          hs=once(hs,'    int naf_block_chunk = 0;', '    int naf_block_chunk = 0;\n    bool trellmo_front_detail = false;')
+          cs=c.read_text(encoding='utf-8')
+          # Only the HR geometry call, never LR, texture or single-view.
+          a='          c = trellis::pixal3d_cond_slat_gpu(dino, naf, views1024, prm, nullptr, &shc);'
+          if cs.count(a)!=2: raise RuntimeError('Unexpected HR/texture call count: '+str(cs.count(a)))
+          cs=cs.replace(a,'''          const char* front_detail_setting = getenv("TRELLMO_MV_FRONT_DETAIL");
+                    prm.trellmo_front_detail = cfg.pixal3d_weights == "mv" && views1024.size() >= 4 &&
+                        (!front_detail_setting || std::string(front_detail_setting) != "0");
+          '''+a,1)
+          gs=g.read_text(encoding='utf-8')
+          gs='#include "trellmo_front_detail.h"\n'+gs
+          a=gs.index('static Pixal3dCond cond_slat_gpu_chunked(')
+          b=gs.index('Pixal3dCond pixal3d_cond_slat_gpu(',a)
+          part=gs[a:b]
+          part=once(part,'    mv_calc_mats(c2w_flat.data(), V, distance0, calc);',r'''    mv_calc_mats(c2w_flat.data(), V, distance0, calc);
+              std::vector<unsigned char> front_detail;
+              if (prm.trellmo_front_detail && sparse && V >= 4 && R >= 32 && R <= 96 &&
+                  std::isfinite(prm.mesh_scale) && prm.mesh_scale > 0) {
+                  Camera cam{};
+                  cam.has_c2w = true; cam.mesh_scale = prm.mesh_scale; cam.fov_x = views[0].fov_x;
+                  std::memcpy(cam.c2w, calc.data(), 16*sizeof(float));
+                  std::vector<float> pix, norm;
+                  std::vector<uint8_t> valid;
+                  proj_grid_project(R, R, cam, pix, norm, valid);
+                  double m[16], inv[16];
+                  for (int k=0;k<16;++k) m[k]=cam.c2w[k];
+                  if (mat4_inverse_d(m, inv)) {
+                      std::vector<trellmo_front_detail::Point> points;
+                      points.reserve(sel.size());
+                      const float step = 1.0f / ((R-1)*prm.mesh_scale);
+                      for (auto id:sel) {
+                          const int ix=id/(R*R), iy=(id/R)%R, iz=id%R;
+                          const double x=(-1.0+2.0*ix/(R-1))/(2.0*prm.mesh_scale);
+                          const double y=-(-1.0+2.0*iz/(R-1))/(2.0*prm.mesh_scale);
+                          const double z=(-1.0+2.0*iy/(R-1))/(2.0*prm.mesh_scale);
+                          const float depth=(float)-(inv[8]*x+inv[9]*y+inv[10]*z+inv[11]);
+                          points.push_back({pix[2*(size_t)id],pix[2*(size_t)id+1],depth,valid[(size_t)id]!=0});
+                      }
+                      front_detail=trellmo_front_detail::select(points,R,step);
+                      size_t n=0; for(auto f:front_detail) n+=f!=0;
+                      printf("      [TRELLMO FRONT DETAIL] HR geometry: %zu/%zu front-visible interior tokens; local front weight 1.5; global unchanged\n", n,front_detail.size());
+                  }
+              }''')
+          part=once(part,'        for (GKind& k : gk) k = GKind{};',r'''        // Reweight existing bilinear taps only. The outer inv_v is unchanged.
+                  // All views still contribute; each selected token's weights sum to one.
+                  if (front_detail.size()==(size_t)NT) {
+                      const float factor = trellmo_front_detail::tap_factor(V,v);
+                      for (size_t j=0;j<front_detail.size();++j) if(front_detail[j])
+                          for(int t=0;t<4;++t) { w_lr[t][j]*=factor; w_hr[t][j]*=factor; }
+                  }
+                  for (GKind& k : gk) k = GKind{};''')
+          gs=gs[:a]+part+gs[b:]
+          for p,data in [(h,hs),(g,gs),(c,cs)]:p.write_text(data,encoding='utf-8',newline='\n')
+          print('Front-detail patch applied to chunked HR shape conditioning only.')
+          PYFRONT
+          cat > repair/trellmo_front_detail.h <<'HFRONT'
+          #pragma once
+          #include <vector>
+          #include <cmath>
+          #include <algorithm>
+          #include <limits>
+          namespace trellmo_front_detail {
+          struct Point {float x,y,depth; bool valid;};
+          inline float tap_factor(int views,int view) {
+              return views*(view==0?1.5f:1.0f)/(views+0.5f);
+          }
+          // Coarse depth-buffer approximation, not exact mesh visibility. Keep silhouette
+          // edge bins, depth discontinuities and occluded tokens on the original average.
+          inline std::vector<unsigned char> select(const std::vector<Point>& p,int R,float step) {
+              std::vector<unsigned char> out(p.size(),0);
+              if(R<3 || R>96 || !std::isfinite(step) || step<=0) return out;
+              const float inf=std::numeric_limits<float>::infinity();
+              std::vector<float> depth((size_t)R*R,inf);
+              auto bin=[&](const Point& q)->int {
+                  if(!q.valid || !std::isfinite(q.x)||!std::isfinite(q.y)||!std::isfinite(q.depth)||
+                     q.depth<=0 || q.x<0 || q.y<0 || q.x>=R || q.y>=R) return -1;
+                  return (int)q.y*R+(int)q.x;
+              };
+              for(const auto& q:p){int b=bin(q);if(b>=0) depth[b]=std::min(depth[b],q.depth);}
+              for(size_t i=0;i<p.size();++i){
+                  int b=bin(p[i]); if(b<0) continue;
+                  int x=b%R,y=b/R;
+                  if(x==0||x==R-1||y==0||y==R-1||p[i].depth-depth[b]>0.75f*step) continue;
+                  bool interior=true;
+                  for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx){
+                      float d=depth[(y+dy)*R+x+dx];
+                      if(!std::isfinite(d)||std::fabs(d-depth[b])>3.0f*step) interior=false;
+                  }
+                  out[i]=interior?1:0;
+              }
+              return out;
+          }
+          }
+          HFRONT
+          cat > repair/test_front_detail.cpp <<'TFRONT'
+          #include "trellmo_front_detail.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              using namespace trellmo_front_detail;
+              std::vector<Point> p;
+              for(int y=1;y<=5;++y)for(int x=1;x<=5;++x)p.push_back({float(x),float(y),2.f,true});
+              p.push_back({3.f,3.f,3.f,true});
+              p.push_back({3.f,3.f,2.f,false});
+              auto m=select(p,7,.1f);
+              int n=0;for(auto v:m)n+=v;
+              assert(n==9 && m[12] && !m[0] && !m[25] && !m[26]);
+              for(int V=4;V<=10;++V){
+                  float sum=0;for(int i=0;i<V;++i)sum+=tap_factor(V,i)/V;
+                  assert(std::fabs(sum-1.f)<1e-6f);
+                  assert(tap_factor(V,0)>1.f && tap_factor(V,1)<1.f);
+              }
+              p[12].depth=1.f;
+              m=select(p,7,.1f);assert(!m[12]);
+              puts("Front detail CPU tests passed");
+          }
+          TFRONT
+          cp repair/trellmo_front_detail.h src/include/
+          python repair/patch_front_detail.py src
+          # Same Windows portability corrections as the verified recovery workflow.
+          python - <<'PYPORT'
+          from pathlib import Path
+          import re
+          root=Path('src')
+          paths=[p for d in (root/'src',root/'include') for p in d.rglob('*') if p.is_file() and p.suffix.lower() in ('.c','.cc','.cpp','.cxx','.h','.hh','.hpp','.hxx','.inl') and re.search(rb'\bgetenv\s*\(',p.read_bytes())]
+          paths.append(root/'thirdparty/xatlas/xatlas.cpp')
+          for p in paths:
+              b=p.read_bytes()
+              if not re.search(rb'(?m)^\s*#\s*include\s*<stdlib\.h>',b):
+                  bom=b'\xef\xbb\xbf' if b.startswith(b'\xef\xbb\xbf') else b''
+                  p.write_bytes(bom+b'#include <stdlib.h>\n'+b[len(bom):])
+          PYPORT
+      - name: Run source and CPU branch tests
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          python repair/test_patch.py
+          clang++ -std=c++17 -O2 -I src/include repair/test_matte.cpp -o matte_test.exe
+          ./matte_test.exe
+          clang++ -std=c++17 -O2 -I src/include repair/test_front_detail.cpp -o front_detail_test.exe
+          ./front_detail_test.exe
+          clang++ -std=c++17 -O2 recovery/tests/checkpoint_test.cpp -o checkpoint_test.exe
+          ./checkpoint_test.exe checkpoint-test-data
+      - name: Compile native Windows Vulkan server
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          clang++ --version
+          glslc --version
+          test -f /clang64/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake
+          cmake -S src -B native-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_PREFIX_PATH="$(cygpath -m /clang64)" \
+            -DSPIRV-Headers_DIR="$(cygpath -m /clang64/share/cmake/SPIRV-Headers)" \
+            -DGGML_VULKAN=ON -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build native-build --target trellis-server --parallel 2
+          mkdir -p candidate
+          mapfile -t exes < <(find native-build -type f -name trellis-server.exe)
+          test "${#exes[@]}" = 1
+          cp "${exes[0]}" candidate/trellis-server-native.exe
+          cp -r recovery/licenses candidate/
+          cp recovery/RECOVERY_LIMITATIONS.txt candidate/
+          # Supply matching compiler DLLs, not a graphics driver or model weights.
+          python - <<'PYDLL'
+          import os,re,shutil,subprocess
+          from pathlib import Path
+          out=Path('candidate'); clangbin=Path(shutil.which('clang')).parent
+          system=Path(os.environ['SystemRoot'])/'System32'
+          todo=[out/'trellis-server-native.exe']; seen=set()
+          while todo:
+              p=todo.pop()
+              for dll in re.findall(r'DLL Name:\s*([^\r\n]+)',subprocess.check_output(['llvm-objdump','-p',str(p)],text=True)):
+                  dll=dll.strip(); key=dll.lower()
+                  if key in seen: continue
+                  seen.add(key)
+                  if key.startswith(('api-ms-win-','ext-ms-win-')) or key=='vulkan-1.dll': continue
+                  if (clangbin/dll).is_file():
+                      q=out/dll; shutil.copy2(clangbin/dll,q); todo.append(q)
+                  elif not (system/dll).is_file(): raise RuntimeError('Unresolved native dependency: '+dll)
+          PYDLL
+      - name: Compile matching controller and verify build manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash candidate/trellis-server-native.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $out = Join-Path $pwd 'candidate/trellis-server.exe'
+          Push-Location recovery/adapter
+          try {
+              gofmt -w main.go main_test.go
+              if ($LASTEXITCODE -ne 0) { throw 'gofmt failed' }
+              go test ./...
+              if ($LASTEXITCODE -ne 0) { throw 'Controller tests failed' }
+              $env:GOOS='windows'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'
+              go build -trimpath -ldflags "-X main.nativeHash=$hash" -o $out .
+              if ($LASTEXITCODE -ne 0) { throw 'Controller build failed' }
+          } finally { Pop-Location }
+          $files = Get-ChildItem candidate -File | ForEach-Object {
+              @{name=$_.Name; sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
+          }
+          $manifest = @{state='COMPILED_NOT_GPU_TESTED';build='native-mv-front-detail-candidate-14210503';nativeSource='142105033299568be2e889f55a4f36cef3723e7b';ggmlSource='737e88f25d4f62254f3b7a726fd9663036cc94da';files=@($files)}
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content candidate/BUILD_MANIFEST.json
+          @'
+          NEWLY COMPILED CANDIDATE, NOT AN INSTALLER.
+          The existing TRELLMO launcher, security approval, and app remain unchanged.
+          No model weights or app executables are included.
+          Apply your original protected-launcher approval/signing procedure before installing.
+          Windows build and CPU branch checks do not prove Intel GPU inference or geometry quality.
+          A 512 budget fallback uses the existing 1024 texture flow with retained 512 shape latents.
+          MV matte guard is conservative and experimental; TRELLMO_MV_MATTE_GUARD=0 disables it.
+          Experimental HR shape front-visible interior feature weighting only; TRELLMO_MV_FRONT_DETAIL=0 restores original weighting.
+          '@ | Set-Content candidate/READ_BEFORE_INSTALL.txt
+      - name: Upload compiled native runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO-MV-Front-Detail-Native
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload exact new source changes for reproducibility
+        uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO-MV-Front-Detail-Source
+          path: repair/
+          if-no-files-found: error
+          retention-days: 7
