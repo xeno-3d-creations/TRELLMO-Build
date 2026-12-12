@@ -1,0 +1,56 @@
+name: Package standalone TRELLMO Vulkan batching test
+on:
+  push:
+    branches: [codex/vulkan-timing]
+    paths: [.github/workflows/trellmo-vulkan-batch-package.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    steps:
+      - name: Download exact Front Detail candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: TRELLMO-Vulkan-Batch-Candidate
+          run-id: 48953538073
+          github-token: ${{ github.token }}
+          path: package
+      - name: Verify candidate and add standalone launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content package/BUILD_MANIFEST.json -Raw | ConvertFrom-Json
+          if ($manifest.build -ne 'native-mv-front-detail-candidate-14210503' -or
+              $manifest.nativeSource -ne '142105033299568be2e889f55a4f36cef3723e7b') {
+              throw 'Unexpected build manifest'
+          }
+          foreach ($f in $manifest.files) {
+              if ((Get-FileHash -LiteralPath (Join-Path 'package' $f.name)).Hash -ne $f.sha256) {
+                  throw "Candidate hash mismatch: $($f.name)"
+              }
+          }
+          [IO.File]::WriteAllBytes((Join-Path $pwd 'package/Run-Vulkan-Batch-Test.ps1'), [Convert]::FromBase64String('cGFyYW0oDQogICAgW3N0cmluZ10kUnVudGltZSA9ICRQU1NjcmlwdFJvb3QsDQogICAgW3N0cmluZ10kQXBwID0gIiRlbnY6VVNFUlBST0ZJTEVcT25lRHJpdmVcRGVza3RvcFxYZW5vM0RfRlVMTF9BUFBcVFJFTExNT19JU05FVF9FWElTVElOR19GT0xERVJfTElOS19GSVhFRF9XSU5ET1dTXFRSRUxMTU9fTUFUUklYX1JFQlVJTEQiLA0KICAgIFtzdHJpbmddJEltYWdlDQopDQokRXJyb3JBY3Rpb25QcmVmZXJlbmNlID0gJ1N0b3AnDQokcnVudGltZURpciA9IChSZXNvbHZlLVBhdGggLUxpdGVyYWxQYXRoICRSdW50aW1lKS5Qcm92aWRlclBhdGgNCiRzZXJ2ZXIgPSBKb2luLVBhdGggJHJ1bnRpbWVEaXIgJ3RyZWxsaXMtc2VydmVyLmV4ZScNCiRtYW5pZmVzdCA9IEdldC1Db250ZW50IC1MaXRlcmFsUGF0aCAoSm9pbi1QYXRoICRydW50aW1lRGlyICdCVUlMRF9NQU5JRkVTVC5qc29uJykgLVJhdyB8IENvbnZlcnRGcm9tLUpzb24NCmZvcmVhY2ggKCRuYW1lIGluICd0cmVsbGlzLXNlcnZlci5leGUnLCAndHJlbGxpcy1zZXJ2ZXItbmF0aXZlLmV4ZScsICdsaWJjKysuZGxsJykgew0KICAgICRyZWNvcmQgPSBAKCRtYW5pZmVzdC5maWxlcyB8IFdoZXJlLU9iamVjdCB7ICRfLm5hbWUgLWVxICRuYW1lIH0pDQogICAgaWYgKCRyZWNvcmQuQ291bnQgLW5lIDEgLW9yIChHZXQtRmlsZUhhc2ggLUxpdGVyYWxQYXRoIChKb2luLVBhdGggJHJ1bnRpbWVEaXIgJG5hbWUpKS5IYXNoIC1uZSAkcmVjb3JkWzBdLnNoYTI1Nikgew0KICAgICAgICB0aHJvdyAiRGlhZ25vc3RpYyBydW50aW1lIGNvdWxkIG5vdCBiZSB2ZXJpZmllZDogJG5hbWUiDQogICAgfQ0KfQ0KaWYgKEdldC1Qcm9jZXNzIC1OYW1lICd0cmVsbGlzLXNlcnZlcionIC1FcnJvckFjdGlvbiBTaWxlbnRseUNvbnRpbnVlKSB7DQogICAgdGhyb3cgJ0Nsb3NlIFRSRUxMTU8gYW5kIGl0cyBzZXJ2ZXIgYmVmb3JlIHRoZSBkaWFnbm9zdGljIHJ1bi4nDQp9DQokbXYgPSBKb2luLVBhdGggJEFwcCAnUGl4YWwzRF9JbnN0YWxsZWRcbW9kZWxzJw0KJHN2ID0gSm9pbi1QYXRoICRBcHAgJ1BpeGFsM0RfSW5zdGFsbGVkXG1vZGVscy1zdicNCmZvcmVhY2ggKCRmb2xkZXIgaW4gJG12LCAkc3YpIHsNCiAgICBpZiAoLW5vdCAoVGVzdC1QYXRoIC1MaXRlcmFsUGF0aCAoSm9pbi1QYXRoICRmb2xkZXIgJ3BpeGFsM2QtbW9kZWxzLmpzb24nKSAtUGF0aFR5cGUgTGVhZikpIHsNCiAgICAgICAgdGhyb3cgIk1vZGVsIG1hbmlmZXN0IG1pc3NpbmcgYXQgJGZvbGRlciINCiAgICB9DQp9DQppZiAoLW5vdCAkSW1hZ2UpIHsNCiAgICBBZGQtVHlwZSAtQXNzZW1ibHlOYW1lIFN5c3RlbS5XaW5kb3dzLkZvcm1zDQogICAgJHBpY2tlciA9IE5ldy1PYmplY3QgV2luZG93cy5Gb3Jtcy5PcGVuRmlsZURpYWxvZw0KICAgIHRyeSB7DQogICAgICAgICRwaWNrZXIuVGl0bGUgPSAnQ2hvb3NlIHRoZSBwcmVwYXJlZCBzaW5nbGUtdmlldyBQTkcgd2l0aCBhIHRyYW5zcGFyZW50IGJhY2tncm91bmQnDQogICAgICAgICRwaWNrZXIuRmlsdGVyID0gJ1BORyBpbWFnZSAoKi5wbmcpfCoucG5nJw0KICAgICAgICBpZiAoJHBpY2tlci5TaG93RGlhbG9nKCkgLW5lIFtXaW5kb3dzLkZvcm1zLkRpYWxvZ1Jlc3VsdF06Ok9LKSB7IHJldHVybiB9DQogICAgICAgICRJbWFnZSA9ICRwaWNrZXIuRmlsZU5hbWUNCiAgICB9IGZpbmFsbHkgeyAkcGlja2VyLkRpc3Bvc2UoKSB9DQp9DQokaW1hZ2VQYXRoID0gKFJlc29sdmUtUGF0aCAtTGl0ZXJhbFBhdGggJEltYWdlKS5Qcm92aWRlclBhdGgNCmlmIChbSU8uUGF0aF06OkdldEV4dGVuc2lvbigkaW1hZ2VQYXRoKSAtaW5lICcucG5nJykgeyB0aHJvdyAnQ2hvb3NlIGEgUE5HIHdpdGggYW4gYWxwaGEgbWF0dGUuJyB9DQokcG9ydCA9IDE4MDgwDQppZiAoR2V0LU5ldFRDUENvbm5lY3Rpb24gLVN0YXRlIExpc3RlbiAtTG9jYWxQb3J0ICRwb3J0IC1FcnJvckFjdGlvbiBTaWxlbnRseUNvbnRpbnVlKSB7DQogICAgdGhyb3cgIkRpYWdub3N0aWMgcG9ydCAkcG9ydCBpcyBhbHJlYWR5IGluIHVzZS4iDQp9DQokcnVuRGlyID0gSm9pbi1QYXRoICRlbnY6VVNFUlBST0ZJTEUgKCJUUkVMTE1PLVZ1bGthbi1CYXRjaC1UZXN0LSIgKyAoR2V0LURhdGUgLUZvcm1hdCAneXl5eU1NZGQtSEhtbXNzJykpDQpOZXctSXRlbSAtSXRlbVR5cGUgRGlyZWN0b3J5IC1QYXRoICRydW5EaXIgfCBPdXQtTnVsbA0KJGlucHV0UG5nID0gSm9pbi1QYXRoICRydW5EaXIgJ2lucHV0LnBuZycNCkNvcHktSXRlbSAtTGl0ZXJhbFBhdGggJGltYWdlUGF0aCAtRGVzdGluYXRpb24gJGlucHV0UG5nDQokc2VydmVyTG9nID0gSm9pbi1QYXRoICRydW5EaXIgJ25hdGl2ZS1zdGRlcnIubG9nJw0KJG91dHB1dExvZyA9IEpvaW4tUGF0aCAkcnVuRGlyICduYXRpdmUtc3Rkb3V0LmxvZycNCiRnbGIgPSBKb2luLVBhdGggJHJ1bkRpciAnYmVuY2htYXJrLmdsYicNCiRiYXNlVXJsID0gImh0dHA6Ly8xMjcuMC4wLjE6JHBvcnQiDQokc2VydmVyQXJncyA9ICctLWhvc3QgMTI3LjAuMC4xIC0tcG9ydCB7MH0gLS1tb2RlbHMgInsxfSIgLS1tb2RlbHMtc3YgInsyfSInIC1mICRwb3J0LCAkbXYsICRzdg0KJHByb2MgPSBTdGFydC1Qcm9jZXNzIC1GaWxlUGF0aCAkc2VydmVyIC1Bcmd1bWVudExpc3QgJHNlcnZlckFyZ3MgLVdvcmtpbmdEaXJlY3RvcnkgJHJ1bnRpbWVEaXIgLVJlZGlyZWN0U3RhbmRhcmRPdXRwdXQgJG91dHB1dExvZyAtUmVkaXJlY3RTdGFuZGFyZEVycm9yICRzZXJ2ZXJMb2cgLVBhc3NUaHJ1DQp0cnkgew0KICAgICRyZWFkeSA9ICRmYWxzZQ0KICAgIGZvciAoJGkgPSAwOyAkaSAtbHQgNjA7ICRpKyspIHsNCiAgICAgICAgaWYgKCRwcm9jLkhhc0V4aXRlZCkgeyB0aHJvdyAiRGlhZ25vc3RpYyBzZXJ2ZXIgZXhpdGVkLiBDaGVjayAkc2VydmVyTG9nIiB9DQogICAgICAgIHRyeSB7DQogICAgICAgICAgICAkcmVzcG9uc2UgPSBJbnZva2UtV2ViUmVxdWVzdCAtVXNlQmFzaWNQYXJzaW5nIC1VcmkgIiRiYXNlVXJsL2hlYWx0aCIgLVRpbWVvdXRTZWMgMg0KICAgICAgICAgICAgaWYgKCRyZXNwb25zZS5TdGF0dXNDb2RlIC1lcSAyMDApIHsgJHJlYWR5ID0gJHRydWU7IGJyZWFrIH0NCiAgICAgICAgfSBjYXRjaCB7IFN0YXJ0LVNsZWVwIC1TZWNvbmRzIDEgfQ0KICAgIH0NCiAgICBpZiAoLW5vdCAkcmVhZHkpIHsgdGhyb3cgIkRpYWdub3N0aWMgc2VydmVyIGRpZCBub3QgYmVjb21lIHJlYWR5LiBDaGVjayAkc2VydmVyTG9nIiB9DQoNCiAgICBXcml0ZS1Ib3N0ICJSdW5uaW5nIG9uZSBzaW5nbGUtdmlldyBiZW5jaG1hcmsgb24gdGhlIDgtbm9kZSAvIDgtTWlCIGNhbmRpZGF0ZS4gTG9nczogJHJ1bkRpciINCiAgICAkY3VybEFyZ3MgPSBAKA0KICAgICAgICAnLS1zaWxlbnQnLCAnLS1zaG93LWVycm9yJywgJy0tZmFpbCcsICctLW1heC10aW1lJywgJzM2MDAnLA0KICAgICAgICAnLS1mb3JtJywgImltYWdlPUAkaW5wdXRQbmc7dHlwZT1pbWFnZS9wbmciLA0KICAgICAgICAnLS1mb3JtLXN0cmluZycsICdyZXNvbHV0aW9uPTEwMjQnLA0KICAgICAgICAnLS1mb3JtLXN0cmluZycsICdzZWVkPTQyJywNCiAgICAgICAgJy0tZm9ybS1zdHJpbmcnLCAnZm92PTAuNTE0MzU1JywNCiAgICAgICAgJy0tZm9ybS1zdHJpbmcnLCAndXY9eGF0bGFzJywNCiAgICAgICAgJy0tZm9ybS1zdHJpbmcnLCAnc3RlcHNfc3M9MScsDQogICAgICAgICctLWZvcm0tc3RyaW5nJywgJ3N0ZXBzX3NoYXBlPTEnLA0KICAgICAgICAnLS1mb3JtLXN0cmluZycsICdzdGVwc190ZXh0dXJlPTEnLA0KICAgICAgICAnLS1mb3JtLXN0cmluZycsICdyZWZpbmVtZW50X3Rva2Vucz04MzMzJywNCiAgICAgICAgJy0tb3V0cHV0JywgJGdsYiwgIiRiYXNlVXJsL2dlbmVyYXRlLXN2Ig0KICAgICkNCiAgICAmIGN1cmwuZXhlIEBjdXJsQXJncw0KICAgIGlmICgkTEFTVEVYSVRDT0RFIC1uZSAwKSB7IHRocm93ICJCZW5jaG1hcmsgcmVxdWVzdCBmYWlsZWQuIENoZWNrICRzZXJ2ZXJMb2ciIH0NCiAgICBXcml0ZS1Ib3N0ICJCZW5jaG1hcmsgY29tcGxldGUuIExvZ3MgYW5kIG1vZGVsOiAkcnVuRGlyIg0KfSBmaW5hbGx5IHsNCiAgICBpZiAoLW5vdCAkcHJvYy5IYXNFeGl0ZWQpIHsgJiB0YXNra2lsbC5leGUgL1BJRCAkcHJvYy5JZCAvVCAvRiB8IE91dC1OdWxsIH0NCn0NCg=='))
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $pwd 'package/Run-Vulkan-Batch-Test.ps1'), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          @'
+          @echo off
+          powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0Run-Vulkan-Batch-Test.ps1"
+          pause
+          '@ | Set-Content -LiteralPath 'package/Run-Vulkan-Batch-Test.cmd' -Encoding ASCII
+          @'
+          Extract into a new folder away from the installed TRELLMO app.
+          Close TRELLMO and any other Trellis server.
+          Double-click Run-Vulkan-Batch-Test.cmd and choose the same prepared PNG with an alpha matte.
+          This runs one 1024 single-view request and prints the folder holding native-stderr.log.
+          The installed launcher, installed runtime, and model weights are not replaced.
+          '@ | Set-Content -LiteralPath 'package/START-HERE.txt' -Encoding ASCII
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO-Vulkan-Batch-Test
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
