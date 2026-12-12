@@ -1,0 +1,228 @@
+name: TRELLMO isolated Vulkan attention benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/vulkan-fa-bench]
+    paths: [.github/workflows/trellmo-fa-bench.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-vulkan-headers
+            mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-shaderc
+            mingw-w64-clang-x86_64-spirv-headers
+            mingw-w64-clang-x86_64-spirv-tools
+            mingw-w64-clang-x86_64-glslang
+      - name: Build the pinned Vulkan backend and benchmark
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          git init ggml
+          git -C ggml fetch --depth 1 https://github.com/pwilkin/ggml.git 737e88f25d4f62254f3b7a726fd9663036cc94da
+          git -C ggml checkout --detach FETCH_HEAD
+          cat > bench.cpp <<'BENCH_FILE'
+          #include "ggml.h"
+          #include "ggml-alloc.h"
+          #include "ggml-backend.h"
+          #include "ggml-vulkan.h"
+
+          #include <algorithm>
+          #include <chrono>
+          #include <cmath>
+          #include <cstdlib>
+          #include <fstream>
+          #include <iostream>
+          #include <random>
+          #include <stdexcept>
+          #include <vector>
+
+          constexpr int width = 128, heads = 12, keys = 7168, live_keys = 6933;
+
+          struct Result {
+              double ms;
+              std::vector<float> output;
+          };
+
+          Result run(ggml_backend_t backend, int queries, int variant) {
+              const std::string setting = "TRELLMO_FA_BENCH_VARIANT=" + std::to_string(variant);
+              if (_putenv(setting.c_str()) != 0) throw std::runtime_error("Cannot select shader variant");
+              std::cout << "Queries " << queries << ", variant " << variant << std::endl;
+              ggml_context * ctx = ggml_init({1024 * 1024, nullptr, true});
+              if (!ctx) throw std::runtime_error("Cannot allocate graph metadata");
+              auto * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, queries, heads, 1);
+              auto * k = ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, width, keys, heads, 1);
+              auto * v = ggml_dup_tensor(ctx, k);
+              const int mask_rows = ((queries + 63) / 64) * 64;
+              auto * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, keys, mask_rows, 1, 1);
+              auto * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / std::sqrt(float(width)), 0, 0);
+              ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+              if (!ggml_backend_supports_op(backend, out)) throw std::runtime_error("GPU does not support this BF16 attention graph");
+              auto * graph = ggml_new_graph(ctx);
+              ggml_build_forward_expand(graph, out);
+              auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+              if (!buffer) throw std::runtime_error("Cannot allocate GPU tensors");
+
+              std::mt19937 rng(42);
+              auto value = [&]() { return float(int(rng() % 2001) - 1000) / 500.0f; };
+              std::vector<float> q_data(width * queries * heads);
+              for (auto & x : q_data) x = value();
+              std::vector<ggml_bf16_t> kv(width * keys * heads);
+              std::vector<ggml_fp16_t> mask(size_t(keys) * mask_rows);
+              for (int row = 0; row < mask_rows; ++row) {
+                  for (int col = 0; col < keys; ++col) {
+                      mask[size_t(row) * keys + col] = ggml_fp32_to_fp16(col < live_keys ? 0.0f : -INFINITY);
+                  }
+              }
+              ggml_backend_tensor_set(q, q_data.data(), 0, ggml_nbytes(q));
+              for (auto * tensor : {k, v}) {
+                  for (size_t i = 0; i < kv.size(); ++i) {
+                      bool padded = (i / width) % keys >= live_keys;
+                      kv[i] = ggml_fp32_to_bf16(padded ? 0.0f : value());
+                  }
+                  ggml_backend_tensor_set(tensor, kv.data(), 0, ggml_nbytes(tensor));
+              }
+              ggml_backend_tensor_set(m, mask.data(), 0, ggml_nbytes(m));
+
+              std::vector<double> samples;
+              for (int i = 0; i < 4; ++i) {
+                  const auto start = std::chrono::steady_clock::now();
+                  if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+                      throw std::runtime_error("Vulkan attention graph failed");
+                  }
+                  ggml_backend_synchronize(backend);
+                  const auto elapsed = std::chrono::steady_clock::now() - start;
+                  if (i > 0) samples.push_back(std::chrono::duration<double, std::milli>(elapsed).count());
+              }
+              std::sort(samples.begin(), samples.end());
+              Result result{samples[1], std::vector<float>(width * queries * heads)};
+              ggml_backend_tensor_get(out, result.output.data(), 0, ggml_nbytes(out));
+              ggml_backend_buffer_free(buffer);
+              ggml_free(ctx);
+              return result;
+          }
+
+          int main(int argc, char ** argv) {
+              try {
+                  if (argc != 3) throw std::runtime_error("Expected Vulkan device index and query count");
+                  const int device = std::stoi(argv[1]);
+                  const int queries = std::stoi(argv[2]);
+                  if (device < 0 || size_t(device) >= ggml_backend_vk_get_device_count()) throw std::runtime_error("Invalid Vulkan GPU index");
+                  if (queries != 512 && queries != 6933) throw std::runtime_error("Use the profiled query counts");
+                  auto backend = ggml_backend_vk_init(size_t(device));
+                  if (!backend) throw std::runtime_error("Cannot initialize Vulkan");
+                  const auto baseline = run(backend, queries, 0);
+                  std::ofstream csv("attention-" + std::to_string(queries) + ".csv");
+                  if (!csv) throw std::runtime_error("Cannot create results CSV");
+                  csv << "queries,variant,median_ms,baseline_ms,max_abs_error,rms_error,status\n";
+                  for (int variant : {1, 2, 0}) {
+                      const auto trial = run(backend, queries, variant);
+                      double max_error = 0, squared_error = 0;
+                      bool finite = true;
+                      for (size_t i = 0; i < trial.output.size(); ++i) {
+                          const double delta = double(trial.output[i]) - baseline.output[i];
+                          finite &= std::isfinite(delta);
+                          max_error = std::max(max_error, std::abs(delta));
+                          squared_error += delta * delta;
+                      }
+                      const double rms = std::sqrt(squared_error / trial.output.size());
+                      const bool ok = finite && max_error <= 0.002 && rms <= 0.0002;
+                      csv << queries << ',' << variant << ',' << trial.ms << ',' << baseline.ms << ','
+                          << max_error << ',' << rms << ',' << (ok ? "passed" : "failed") << std::endl;
+                      std::cout << "Median " << trial.ms << " ms; baseline " << baseline.ms
+                                << " ms; max error " << max_error << "; RMS " << rms
+                                << (ok ? "; passed" : "; failed") << std::endl;
+                  }
+                  ggml_backend_free(backend);
+                  return 0;
+              } catch (const std::exception & e) {
+                  std::cerr << e.what() << std::endl;
+                  return 1;
+              }
+          }
+          BENCH_FILE
+          cat > patch.py <<'BENCH_FILE'
+          from pathlib import Path
+
+          path = Path("ggml/src/ggml-vulkan/ggml-vulkan.cpp")
+          src = path.read_text(encoding="utf-8")
+          anchor = "    const uint32_t alignment = tuning_params.block_cols;\n"
+          assert src.count(anchor) == 1
+          src = src.replace(anchor, """
+              if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && tuning_params.path == FA_SCALAR &&
+                  HSK == 128 && HSV == 128 && KV == 7168 && (N == 512 || N == 6933) &&
+                  k->type == GGML_TYPE_BF16 && v->type == GGML_TYPE_BF16 && f32acc) {
+                  const char * setting = std::getenv("TRELLMO_FA_BENCH_VARIANT");
+                  auto candidate = tuning_params;
+                  if (setting && (setting[0] == '1' || setting[0] == '2')) {
+                      candidate.shmem_staging = true;
+                      if (setting[0] == '2') candidate.block_rows *= 2;
+                      if (ggml_vk_flash_attn_scalar_shmem_support(ctx->device, candidate, HSK, HSV, f32acc, k->type, v->type)) {
+                          tuning_params = candidate;
+                      } else {
+                          throw std::runtime_error("Benchmark tile exceeds GPU shared memory");
+                      }
+                  }
+                  fprintf(stderr, "[FA bench] q=%u kv=%u Br=%u Bc=%u wg=%u staging=%u\\n",
+                          N, KV, tuning_params.block_rows, tuning_params.block_cols, tuning_params.workgroup_size,
+                          unsigned(tuning_params.shmem_staging));
+              }
+          """ + anchor)
+          path.write_text(src, encoding="utf-8")
+          BENCH_FILE
+          cat > CMakeLists.txt <<'BENCH_FILE'
+          cmake_minimum_required(VERSION 3.16)
+          project(trellmo_fa_bench LANGUAGES C CXX)
+          add_subdirectory(ggml)
+          add_executable(trellmo-fa-bench bench.cpp)
+          target_compile_features(trellmo-fa-bench PRIVATE cxx_std_17)
+          target_link_libraries(trellmo-fa-bench PRIVATE ggml ggml-vulkan)
+          BENCH_FILE
+          cat > Run-FA-Bench.cmd <<'BENCH_FILE'
+          @echo off
+          cd /d "%~dp0"
+          set "gpu=%~1"
+          if not defined gpu set "gpu=0"
+          if not "%gpu%"=="0" echo Using Vulkan device %gpu%
+          echo Close TRELLMO before starting. This runs only two isolated attention shapes.
+          set "GGML_VK_PERF_LOGGER="
+          for %%Q in (512 6933) do (
+              trellmo-fa-bench.exe "%gpu%" %%Q > attention-%%Q.log 2>&1
+              type attention-%%Q.log
+              if errorlevel 1 goto done
+          )
+          :done
+          echo Send both attention CSVs and logs.
+          pause
+          BENCH_FILE
+          python patch.py
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_PREFIX_PATH="$(cygpath -m /clang64)" \
+            -DSPIRV-Headers_DIR="$(cygpath -m /clang64/share/cmake/SPIRV-Headers)" \
+            -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target trellmo-fa-bench --parallel 2
+          mkdir package
+          cp build/trellmo-fa-bench.exe Run-FA-Bench.cmd ggml/LICENSE package/
+          for dll in libc++.dll libunwind.dll libwinpthread-1.dll; do
+            if test -f "/clang64/bin/$dll"; then cp "/clang64/bin/$dll" package/; fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO-Vulkan-FA-Benchmark
+          path: package/
+          if-no-files-found: error
