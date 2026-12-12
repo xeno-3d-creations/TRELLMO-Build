@@ -1,0 +1,67 @@
+name: Package matching TRELLMO 8 MiB launcher and runtime
+on:
+  push:
+    branches: [codex/vulkan-timing]
+    paths: [.github/workflows/trellmo-8mib-main-app-package.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: TRELLMO-Vulkan-Batch-Candidate
+          run-id: 48953538073
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Verify the candidate and Windows installer operations
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = @{
+            'trellis-server-native.exe' = '115bca10d4455319cfc526b2c4e8a985ed864cf1a87c7150e398de076a89d436'
+            'trellis-server.exe' = '7da934d2fcb0eaee6ca41fff526071ff3a3ecc7053257e7eb1c57ea9d66ebb7a'
+            'BUILD_MANIFEST.json' = '1ff48be3c8b5e80b207eaa3e4c37c35b6584e53bbffb3b7950e10ee3f5320d74'
+          }
+          New-Item -ItemType Directory -Path 'package/payload' | Out-Null
+          foreach ($item in $expected.GetEnumerator()) {
+            $source = Join-Path 'candidate' $item.Key
+            if ((Get-FileHash -LiteralPath $source).Hash -ne $item.Value) { throw "Unexpected payload hash: $source" }
+            Copy-Item -LiteralPath $source -Destination 'package/payload'
+          }
+          Copy-Item -LiteralPath 'candidate/licenses' -Destination 'package/licenses' -Recurse
+          $installer = Join-Path $pwd 'package/Install-TRELLMO-8MiB.ps1'
+          [IO.File]::WriteAllBytes($installer, [Convert]::FromBase64String('W0NtZGxldEJpbmRpbmcoKV0NCnBhcmFtKA0KICAgIFtzdHJpbmddJEFwcCA9ICIkZW52OlVTRVJQUk9GSUxFXE9uZURyaXZlXERlc2t0b3BcWGVubzNEX0ZVTExfQVBQXFRSRUxMTU9fSVNORVRfRVhJU1RJTkdfRk9MREVSX0xJTktfRklYRURfV0lORE9XU1xUUkVMTE1PX01BVFJJWF9SRUJVSUxEIiwNCiAgICBbc3dpdGNoXSRVbmRvDQopDQokRXJyb3JBY3Rpb25QcmVmZXJlbmNlID0gJ1N0b3AnDQokYXBwUm9vdCA9IChSZXNvbHZlLVBhdGggLUxpdGVyYWxQYXRoICRBcHApLlByb3ZpZGVyUGF0aA0KJHJ1bnRpbWUgPSAnUGl4YWwzRF9JbnN0YWxsZWRccnVudGltZS1YRU5PLVNWJw0KJGJhY2t1cCA9IEpvaW4tUGF0aCAoU3BsaXQtUGF0aCAkYXBwUm9vdCAtUGFyZW50KSAoKFNwbGl0LVBhdGggJGFwcFJvb3QgLUxlYWYpICsgJy1iZWZvcmUtOE1pQicpDQokb3JpZ2luYWwgPSBbb3JkZXJlZF1Aew0KICAgICIkcnVudGltZVx0cmVsbGlzLXNlcnZlci1uYXRpdmUuZXhlIiA9ICdjOWUzYjI1YTJhNTAxNTA4MTFmNTU1MWEzMDU1MzAzOTgyNzk5YmRiNDRmNGExYTM1ZDE4MWUwMGU1MTZiMzE1Jw0KICAgICIkcnVudGltZVx0cmVsbGlzLXNlcnZlci5leGUiID0gJzM3YjkzYWZmYWM4NmMyMzM1NTdmZGM1OGI3YjllZWU5YWJlMjdiOGVhMTNhOTQ5YTVhZGQzNGU0ZDZhNDYzZGYnDQogICAgIiRydW50aW1lXEJVSUxEX01BTklGRVNULmpzb24iID0gJ2VkMzlhNDhmMzE0MWRmYzc4NGE4YjhiY2E0ZDk2MzllODJmZTYzNWMxYTE5YWJmMDAyYTc5NDVjMjUyMTdiZTYnDQogICAgJ1RSRUxMTU8uZXhlJyA9ICdhODJhMTQ1MGMxNTJkN2E2MzRjOGViYTlmYzhiYTU0YTFkMDBkOTJlMmUyODk4YzA0MTEyMDhhOWUzZDkyOGMwJw0KfQ0KJGNhbmRpZGF0ZSA9IFtvcmRlcmVkXUB7DQogICAgIiRydW50aW1lXHRyZWxsaXMtc2VydmVyLW5hdGl2ZS5leGUiID0gJzExNWJjYTEwZDQ0NTUzMTljZmM1MjZiMmM0ZThhOTg1ZWQ4NjRjZjFhODdjNzE1MGUzOThkZTA3NmE4OWQ0MzYnDQogICAgIiRydW50aW1lXHRyZWxsaXMtc2VydmVyLmV4ZSIgPSAnN2RhOTM0ZDJmY2IwZWFlZTZjYTQxZmZmNTI2MDcxZmYzYTNlY2M3MDUzMjU3ZTdlYjFjNTdlYTlkNjZlYmI3YScNCiAgICAiJHJ1bnRpbWVcQlVJTERfTUFOSUZFU1QuanNvbiIgPSAnMWZmNDhiZTNjOGI1ZTgwYjIwN2VhYTNlNGMzN2MzNWI2NTg0ZTUzYmJmZmIzYjc5NTBlMTBlZTNmNTMyMGQ3NCcNCiAgICAnVFJFTExNTy5leGUnID0gJzcwNTFkNWIxM2JjZjQ5ZmFkZjA3MGRmNzgzZmU0NTRjNThjZGU1ZjEyN2U0ODkyOTRkYjVjZDFjMTI1NjE3MzQnDQp9DQpmdW5jdGlvbiBBc3NlcnQtQ2xvc2VkIHsNCiAgICBpZiAoR2V0LVByb2Nlc3MgLU5hbWUgJ1RSRUxMTU8qJywndHJlbGxpcy1zZXJ2ZXIqJywnT1BFTl9UUkVMTE1PKicsJ1RYOEY2RDcqJyAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSkgew0KICAgICAgICB0aHJvdyAnQ2xvc2UgVFJFTExNTyBhbmQgaXRzIHNlcnZlciB3aW5kb3dzIGJlZm9yZSBjaGFuZ2luZyBmaWxlcy4nDQogICAgfQ0KfQ0KZnVuY3Rpb24gU2hhKCRQYXRoKSB7DQogICAgKEdldC1GaWxlSGFzaCAtTGl0ZXJhbFBhdGggJFBhdGggLUFsZ29yaXRobSBTSEEyNTYpLkhhc2guVG9Mb3dlckludmFyaWFudCgpDQp9DQpmdW5jdGlvbiBWZXJpZnktU2V0KCRSb290LCAkSGFzaGVzKSB7DQogICAgZm9yZWFjaCAoJG5hbWUgaW4gJEhhc2hlcy5LZXlzKSB7DQogICAgICAgIGlmICgoU2hhIChKb2luLVBhdGggJFJvb3QgJG5hbWUpKSAtbmUgJEhhc2hlc1skbmFtZV0pIHsgdGhyb3cgIlVuZXhwZWN0ZWQgaGFzaDogJG5hbWUgaW4gJFJvb3QiIH0NCiAgICB9DQp9DQpmdW5jdGlvbiBSZXBsYWNlLVZlcmlmaWVkKCRTb3VyY2UsICREZXN0aW5hdGlvbiwgJEhhc2gpIHsNCiAgICAkdGVtcCA9ICIkRGVzdGluYXRpb24udXBkYXRlLSQoW2d1aWRdOjpOZXdHdWlkKCkuVG9TdHJpbmcoJ04nKSkiDQogICAgdHJ5IHsNCiAgICAgICAgW0lPLkZpbGVdOjpDb3B5KCRTb3VyY2UsICR0ZW1wKQ0KICAgICAgICBpZiAoKFNoYSAkdGVtcCkgLW5lICRIYXNoKSB7IHRocm93ICJTdGFnaW5nIGhhc2ggbWlzbWF0Y2g6ICREZXN0aW5hdGlvbiIgfQ0KICAgICAgICBbSU8uRmlsZV06OlJlcGxhY2UoJHRlbXAsICREZXN0aW5hdGlvbiwgIiR0ZW1wLnByZXZpb3VzIikNCiAgICAgICAgW0lPLkZpbGVdOjpEZWxldGUoIiR0ZW1wLnByZXZpb3VzIikNCiAgICAgICAgaWYgKChTaGEgJERlc3RpbmF0aW9uKSAtbmUgJEhhc2gpIHsgdGhyb3cgIkluc3RhbGxlZCBoYXNoIG1pc21hdGNoOiAkRGVzdGluYXRpb24iIH0NCiAgICB9IGZpbmFsbHkgew0KICAgICAgICBpZiAoW0lPLkZpbGVdOjpFeGlzdHMoJHRlbXApKSB7IFtJTy5GaWxlXTo6RGVsZXRlKCR0ZW1wKSB9DQogICAgfQ0KfQ0KZnVuY3Rpb24gQmluZC1MYXVuY2hlcigkSW5wdXRQYXRoLCAkT3V0cHV0UGF0aCwgW2ludF0kT2Zmc2V0LCBbc3RyaW5nXSRPbGRIYXNoLCBbc3RyaW5nXSROZXdIYXNoKSB7DQogICAgJGJ5dGVzID0gW0lPLkZpbGVdOjpSZWFkQWxsQnl0ZXMoJElucHV0UGF0aCkNCiAgICAkZW5jb2RpbmcgPSBbVGV4dC5FbmNvZGluZ106OkFTQ0lJDQogICAgJGFzY2lpID0gJGVuY29kaW5nLkdldFN0cmluZygkYnl0ZXMpDQogICAgaWYgKCRhc2NpaS5JbmRleE9mKCRPbGRIYXNoLCBbU3RyaW5nQ29tcGFyaXNvbl06Ok9yZGluYWwpIC1uZSAkT2Zmc2V0IC1vcg0KICAgICAgICAkYXNjaWkuTGFzdEluZGV4T2YoJE9sZEhhc2gsIFtTdHJpbmdDb21wYXJpc29uXTo6T3JkaW5hbCkgLW5lICRPZmZzZXQgLW9yDQogICAgICAgICRPbGRIYXNoLkxlbmd0aCAtbmUgJE5ld0hhc2guTGVuZ3RoKSB7DQogICAgICAgIHRocm93ICdUaGUgZXhwZWN0ZWQgbGF1bmNoZXIgaGFzaCBmaWVsZCB3YXMgbm90IGZvdW5kIGF0IGl0cyB2ZXJpZmllZCBsb2NhdGlvbi4nDQogICAgfQ0KICAgICRkaWdlc3QgPSAkZW5jb2RpbmcuR2V0Qnl0ZXMoJE5ld0hhc2gpDQogICAgW0FycmF5XTo6Q29weSgkZGlnZXN0LCAwLCAkYnl0ZXMsICRPZmZzZXQsICRkaWdlc3QuTGVuZ3RoKQ0KICAgIFtJTy5GaWxlXTo6V3JpdGVBbGxCeXRlcygkT3V0cHV0UGF0aCwgJGJ5dGVzKQ0KfQ0KZnVuY3Rpb24gUmVzdG9yZS1PcmlnaW5hbCB7DQogICAgVmVyaWZ5LVNldCAkYmFja3VwICRvcmlnaW5hbA0KICAgIGZvcmVhY2ggKCRuYW1lIGluICRvcmlnaW5hbC5LZXlzKSB7DQogICAgICAgICRwYXRoID0gSm9pbi1QYXRoICRhcHBSb290ICRuYW1lDQogICAgICAgICRoYXNoID0gU2hhICRwYXRoDQogICAgICAgIGlmICgkaGFzaCAtZXEgJG9yaWdpbmFsWyRuYW1lXSkgeyBjb250aW51ZSB9DQogICAgICAgIGlmICgkaGFzaCAtbmUgJGNhbmRpZGF0ZVskbmFtZV0pIHsgdGhyb3cgIlVuZXhwZWN0ZWQgbGl2ZSBmaWxlIGR1cmluZyByZXN0b3JlOiAkbmFtZS4gVmVyaWZpZWQgYmFja3VwOiAkYmFja3VwIiB9DQogICAgICAgIFJlcGxhY2UtVmVyaWZpZWQgKEpvaW4tUGF0aCAkYmFja3VwICRuYW1lKSAkcGF0aCAkb3JpZ2luYWxbJG5hbWVdDQogICAgfQ0KICAgIFZlcmlmeS1TZXQgJGFwcFJvb3QgJG9yaWdpbmFsDQp9DQoNCkFzc2VydC1DbG9zZWQNCmlmICgkVW5kbykgew0KICAgIFJlc3RvcmUtT3JpZ2luYWwNCiAgICBXcml0ZS1Ib3N0ICJPcmlnaW5hbCBUUkVMTE1PIGxhdW5jaGVyIGFuZCB3b3JrZXIgcmVzdG9yZWQgYW5kIHZlcmlmaWVkLiBCYWNrdXAgcmV0YWluZWQ6ICRiYWNrdXAiDQogICAgcmV0dXJuDQp9DQpWZXJpZnktU2V0ICRhcHBSb290ICRvcmlnaW5hbA0KaWYgKChTaGEgKEpvaW4tUGF0aCAkYXBwUm9vdCAiJHJ1bnRpbWVcbGliYysrLmRsbCIpKSAtbmUgJzU5MmFkNWZhZDgwYjBiNWQ1MWYxMzRiNWJhMGU0ZWFlZGIzZWZmMWRmMTllYzgzZjczNmZmNTQ4YTMyYmFmZWMnKSB7DQogICAgdGhyb3cgJ1RoZSBpbnN0YWxsZWQgcnVudGltZSBETEwgZGlmZmVycyBmcm9tIHRoZSBvbmUgc2hhcmVkIGJ5IGJvdGggYnVpbGRzLiBObyBmaWxlcyBjaGFuZ2VkLicNCn0NCmlmIChUZXN0LVBhdGggLUxpdGVyYWxQYXRoICRiYWNrdXApIHsNCiAgICBWZXJpZnktU2V0ICRiYWNrdXAgJG9yaWdpbmFsDQp9IGVsc2Ugew0KICAgIGZvcmVhY2ggKCRuYW1lIGluICRvcmlnaW5hbC5LZXlzKSB7DQogICAgICAgICRjb3B5ID0gSm9pbi1QYXRoICRiYWNrdXAgJG5hbWUNCiAgICAgICAgW3ZvaWRdW0lPLkRpcmVjdG9yeV06OkNyZWF0ZURpcmVjdG9yeSgoU3BsaXQtUGF0aCAkY29weSAtUGFyZW50KSkNCiAgICAgICAgW0lPLkZpbGVdOjpDb3B5KChKb2luLVBhdGggJGFwcFJvb3QgJG5hbWUpLCAkY29weSkNCiAgICB9DQogICAgVmVyaWZ5LVNldCAkYmFja3VwICRvcmlnaW5hbA0KfQ0KJHN0YWdlID0gSm9pbi1QYXRoICRlbnY6VEVNUCAoJ1RSRUxMTU8tOE1pQi0nICsgW2d1aWRdOjpOZXdHdWlkKCkuVG9TdHJpbmcoJ04nKSkNCnRyeSB7DQogICAgW3ZvaWRdW0lPLkRpcmVjdG9yeV06OkNyZWF0ZURpcmVjdG9yeSgoSm9pbi1QYXRoICRzdGFnZSAkcnVudGltZSkpDQogICAgZm9yZWFjaCAoJG5hbWUgaW4gJGNhbmRpZGF0ZS5LZXlzKSB7DQogICAgICAgIGlmICgkbmFtZSAtZXEgJ1RSRUxMTU8uZXhlJykgeyBjb250aW51ZSB9DQogICAgICAgIFtJTy5GaWxlXTo6Q29weSgoSm9pbi1QYXRoICRQU1NjcmlwdFJvb3QgKCdwYXlsb2FkXCcgKyAoU3BsaXQtUGF0aCAkbmFtZSAtTGVhZikpKSwgKEpvaW4tUGF0aCAkc3RhZ2UgJG5hbWUpKQ0KICAgIH0NCiAgICBCaW5kLUxhdW5jaGVyIChKb2luLVBhdGggJGJhY2t1cCAnVFJFTExNTy5leGUnKSAoSm9pbi1QYXRoICRzdGFnZSAnVFJFTExNTy5leGUnKSAzNTM3NzI2ICRvcmlnaW5hbFsiJHJ1bnRpbWVcdHJlbGxpcy1zZXJ2ZXItbmF0aXZlLmV4ZSJdICRjYW5kaWRhdGVbIiRydW50aW1lXHRyZWxsaXMtc2VydmVyLW5hdGl2ZS5leGUiXQ0KICAgIFZlcmlmeS1TZXQgJHN0YWdlICRjYW5kaWRhdGUNCiAgICBBc3NlcnQtQ2xvc2VkDQogICAgVmVyaWZ5LVNldCAkYXBwUm9vdCAkb3JpZ2luYWwNCiAgICB0cnkgew0KICAgICAgICBmb3JlYWNoICgkbmFtZSBpbiAkY2FuZGlkYXRlLktleXMpIHsNCiAgICAgICAgICAgIFJlcGxhY2UtVmVyaWZpZWQgKEpvaW4tUGF0aCAkc3RhZ2UgJG5hbWUpIChKb2luLVBhdGggJGFwcFJvb3QgJG5hbWUpICRjYW5kaWRhdGVbJG5hbWVdDQogICAgICAgIH0NCiAgICAgICAgVmVyaWZ5LVNldCAkYXBwUm9vdCAkY2FuZGlkYXRlDQogICAgfSBjYXRjaCB7DQogICAgICAgICRmYWlsdXJlID0gJF8NCiAgICAgICAgdHJ5IHsgUmVzdG9yZS1PcmlnaW5hbCB9IGNhdGNoIHsgdGhyb3cgIkluc3RhbGwgZmFpbGVkOiAkZmFpbHVyZS4gQXV0b21hdGljIHJlc3RvcmUgZmFpbGVkOiAkXy4gVmVyaWZpZWQgYmFja3VwOiAkYmFja3VwIiB9DQogICAgICAgIHRocm93ICJJbnN0YWxsIGZhaWxlZCBhbmQgdGhlIG9yaWdpbmFsIGZpbGVzIGhhdmUgYmVlbiByZXN0b3JlZDogJGZhaWx1cmUiDQogICAgfQ0KICAgIFdyaXRlLUhvc3QgJzggTWlCIGxhdW5jaGVyIGFuZCBydW50aW1lIGluc3RhbGxlZCBhbmQgdmVyaWZpZWQuIE9wZW4geW91ciB1c3VhbCBUUkVMTE1PLmV4ZS4nDQogICAgV3JpdGUtSG9zdCAiVmVyaWZpZWQgYmFja3VwOiAkYmFja3VwIg0KfSBmaW5hbGx5IHsNCiAgICBSZW1vdmUtSXRlbSAtTGl0ZXJhbFBhdGggJHN0YWdlIC1SZWN1cnNlIC1Gb3JjZSAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZQ0KfQ0K'))
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer,[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          foreach ($name in 'Sha','Bind-Launcher','Replace-Verified') {
+            $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name },$true)
+            . ([scriptblock]::Create($fn.Extent.Text))
+          }
+          $before = Join-Path $pwd 'launcher-before.test'
+          $after = Join-Path $pwd 'launcher-after.test'
+          [IO.File]::WriteAllText($before, 'start:0000:end')
+          Bind-Launcher $before $after 6 '0000' '1111'
+          if ([IO.File]::ReadAllText($after) -ne 'start:1111:end') { throw 'Launcher pin substitution test failed' }
+          Replace-Verified $after $before (Sha $after)
+          if ([IO.File]::ReadAllText($before) -ne 'start:1111:end') { throw 'Windows file replacement test failed' }
+          @'
+          @echo off
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install-TRELLMO-8MiB.ps1"
+          pause
+          '@ | Set-Content -LiteralPath 'package/Install-TRELLMO-8MiB.cmd' -Encoding ASCII
+          @'
+          @echo off
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install-TRELLMO-8MiB.ps1" -Undo
+          pause
+          '@ | Set-Content -LiteralPath 'package/Undo-TRELLMO-8MiB.cmd' -Encoding ASCII
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO-8MiB-Main-App-Update
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
