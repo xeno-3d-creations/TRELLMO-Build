@@ -1461,7 +1461,9 @@ jobs:
           text = cli.read_text(encoding='utf-8')
           start = text.index('int trellis_run_mv(const trellis::TrellisParams& cfg) {')
           a = text[:start]
-          b = text[start:]
+          end = text.index("int trellis_run(", start)
+          b = text[start:end]
+          c = text[end:]
           anchor = '        vector<float> zdec(8*4096);'
           b = replace_once(b, anchor, r'''        if (cfg.pixal3d_weights == "sv" && cfg.sparse.steps == 1) {
                       const char* mode = ::getenv("TRELLMO_SPARSE_ONLY");
@@ -1473,7 +1475,7 @@ jobs:
                   vector<float> zdec(8*4096);''')
           idx = b.index('        vector<float> z = trellis::sample_flow(')
           b = b[:idx] + '        const double trellmo_sparse_start = now();\n' + b[idx:]
-          cli.write_text(a + b, encoding='utf-8', newline='\n')
+          cli.write_text(a + b + c, encoding='utf-8', newline='\n')
 
           server = Path('src/src/trellis-server.cpp')
           text = server.read_text(encoding='utf-8')
