@@ -1,0 +1,235 @@
+name: TRELLMO Vulkan ConvNeXt decoder benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/vulkan-fa-bench]
+    paths: [.github/workflows/trellmo-convnext.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-vulkan-headers
+            mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-shaderc
+            mingw-w64-clang-x86_64-spirv-headers
+            mingw-w64-clang-x86_64-spirv-tools
+            mingw-w64-clang-x86_64-glslang
+      - name: Build the pinned Vulkan backend and benchmark
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          git init ggml
+          git -C ggml fetch --depth 1 https://github.com/pwilkin/ggml.git 737e88f25d4f62254f3b7a726fd9663036cc94da
+          git -C ggml checkout --detach FETCH_HEAD
+          cat > bench.cpp <<'BENCH_FILE'
+          #include "ggml.h"
+          #include "ggml-alloc.h"
+          #include "ggml-backend.h"
+          #include "ggml-vulkan.h"
+
+          #include <algorithm>
+          #include <chrono>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdlib>
+          #include <iomanip>
+          #include <iostream>
+          #include <random>
+          #include <stdexcept>
+          #include <utility>
+          #include <vector>
+
+          constexpr int C = 512, N = 36708, side = 34;
+
+          int main(int argc, char ** argv) {
+              try {
+                  if (argc != 2) throw std::runtime_error("Expected 0 for wall timing or 1 for GPU operator timing");
+                  const bool profile = std::stoi(argv[1]) == 1;
+                  if (_putenv(profile ? "GGML_VK_PERF_LOGGER=1" : "GGML_VK_PERF_LOGGER=") ||
+                      _putenv("GGML_VK_PERF_LOGGER_FREQUENCY=1") ||
+                      _putenv("GGML_VK_PERF_LOGGER_CONCURRENT=")) {
+                      throw std::runtime_error("Could not configure Vulkan timing");
+                  }
+                  if (!ggml_backend_vk_get_device_count()) throw std::runtime_error("No Vulkan device found");
+                  auto backend = ggml_backend_vk_init(0);
+                  if (!backend) throw std::runtime_error("Vulkan initialization failed");
+                  auto * ctx = ggml_init({8 * 1024 * 1024, nullptr, true});
+                  if (!ctx) throw std::runtime_error("Graph metadata allocation failed");
+
+                  std::vector<std::pair<ggml_tensor *, std::vector<float>>> inputs;
+                  std::mt19937 rng(42);
+                  auto tensor = [&](int width, int rows, float scale, float offset = 0) {
+                      auto * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+                      ggml_set_input(t);
+                      std::vector<float> data(size_t(width) * rows);
+                      for (auto & value : data) value = offset + scale * float(int(rng() % 2001) - 1000) / 1000;
+                      inputs.emplace_back(t, std::move(data));
+                      return t;
+                  };
+
+                  auto * features = tensor(C, N, 1.0f);
+                  auto * sentinel = ggml_scale(ctx, ggml_view_2d(ctx, features, C, 1, features->nb[1], 0), 0.0f);
+                  auto * padded = ggml_concat(ctx, features, ggml_cont(ctx, sentinel), 1);
+                  std::vector<int32_t> indices(size_t(27) * N);
+                  auto * neighbors = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, int64_t(indices.size()));
+                  ggml_set_input(neighbors);
+                  auto * kernel = tensor(C, 27 * C, 0.02f);
+                  ggml_tensor * sum = nullptr;
+                  for (int tap = 0; tap < 27; ++tap) {
+                      const int dx = tap % 3 - 1, dy = tap / 3 % 3 - 1, dz = tap / 9 - 1;
+                      for (int i = 0; i < N; ++i) {
+                          const int x = i % side + dx, y = i / side % side + dy, z = i / (side * side) + dz;
+                          const int j = x + side * (y + side * z);
+                          indices[size_t(tap) * N + i] = x >= 0 && x < side && y >= 0 && y < side && z >= 0 && j < N ? j : N;
+                      }
+                      auto * index = ggml_cont(ctx, ggml_view_1d(ctx, neighbors, N, size_t(tap) * N * sizeof(int32_t)));
+                      auto * gathered = ggml_get_rows(ctx, padded, index);
+                      auto * weight = ggml_cont(ctx, ggml_view_2d(ctx, kernel, C, C, 27 * kernel->nb[1], size_t(tap) * kernel->nb[1]));
+                      auto * product = ggml_mul_mat(ctx, weight, gathered);
+                      sum = sum ? ggml_add(ctx, sum, product) : product;
+                  }
+                  auto * h = ggml_add(ctx, sum, tensor(C, 1, 0.01f));
+                  h = ggml_norm(ctx, h, 1e-6f);
+                  h = ggml_add(ctx, ggml_mul(ctx, h, tensor(C, 1, 0.01f, 1.0f)), tensor(C, 1, 0.01f));
+                  h = ggml_add(ctx, ggml_mul_mat(ctx, tensor(C, 4*C, 0.02f), h), tensor(4*C, 1, 0.01f));
+                  h = ggml_silu(ctx, h);
+                  h = ggml_add(ctx, ggml_mul_mat(ctx, tensor(4*C, C, 0.02f), h), tensor(C, 1, 0.01f));
+                  auto * out = ggml_add(ctx, h, features);
+                  ggml_set_output(out);
+                  auto * graph = ggml_new_graph(ctx);
+                  ggml_build_forward_expand(graph, out);
+                  for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                      auto * op = ggml_graph_node(graph, i);
+                      if (!ggml_backend_supports_op(backend, op)) {
+                          throw std::runtime_error(std::string("Vulkan unsupported operator: ") + ggml_op_name(op->op));
+                      }
+                  }
+                  auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+                  if (!alloc || !ggml_gallocr_alloc_graph(alloc, graph)) throw std::runtime_error("Graph allocation failed");
+                  for (const auto & entry : inputs) ggml_backend_tensor_set(entry.first, entry.second.data(), 0, ggml_nbytes(entry.first));
+                  ggml_backend_tensor_set(neighbors, indices.data(), 0, ggml_nbytes(neighbors));
+                  std::cout << "ConvNeXt N=" << N << " C=" << C << ", 27 taps, "
+                            << ggml_gallocr_get_buffer_size(alloc, 0) / (1024*1024) << " MiB graph buffer" << std::endl;
+
+                  std::vector<double> samples;
+                  const int runs = profile ? 1 : 4;
+                  for (int i = 0; i < runs; ++i) {
+                      auto start = std::chrono::steady_clock::now();
+                      if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("Graph compute failed");
+                      ggml_backend_synchronize(backend);
+                      double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                      std::cout << "Completed run " << i+1 << " of " << runs << " in " << ms << " ms" << std::endl;
+                      if (i || profile) samples.push_back(ms);
+                  }
+                  std::sort(samples.begin(), samples.end());
+                  std::cout << "Measured median ms: " << samples[samples.size()/2] << std::endl;
+                  std::vector<float> result(size_t(C) * N);
+                  ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+                  for (float value : result) if (!std::isfinite(value)) throw std::runtime_error("Non-finite output");
+                  uint64_t hash = 14695981039346656037ull;
+                  const auto * bytes = reinterpret_cast<const unsigned char *>(result.data());
+                  for (size_t i = 0; i < ggml_nbytes(out); ++i) {
+                      hash ^= bytes[i];
+                      hash *= 1099511628211ull;
+                  }
+                  std::cout << "Output fingerprint: " << std::hex << hash << std::endl;
+                  ggml_gallocr_free(alloc);
+                  ggml_free(ctx);
+                  ggml_backend_free(backend);
+                  return 0;
+              } catch (const std::exception & e) {
+                  std::cerr << e.what() << std::endl;
+                  return 1;
+              }
+          }
+          BENCH_FILE
+          cat > CMakeLists.txt <<'BENCH_FILE'
+          cmake_minimum_required(VERSION 3.16)
+          project(trellmo_fa_bench LANGUAGES C CXX)
+          add_subdirectory(ggml)
+          add_executable(trellmo-convnext-bench bench.cpp)
+          target_compile_features(trellmo-convnext-bench PRIVATE cxx_std_17)
+          target_link_libraries(trellmo-convnext-bench PRIVATE ggml ggml-vulkan)
+          BENCH_FILE
+          cat > Run-ConvNeXt-Profile.cmd <<'BENCH_FILE'
+          @echo off
+          echo Close TRELLMO before running this benchmark.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run-ConvNeXt-Profile.ps1"
+          pause
+          BENCH_FILE
+          cat > Run-ConvNeXt-Profile.ps1 <<'BENCH_FILE'
+          $ErrorActionPreference = 'Stop'
+          $results = Join-Path $PSScriptRoot ('convnext-results-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+          New-Item -ItemType Directory -Path $results | Out-Null
+          Push-Location -LiteralPath $PSScriptRoot
+          try {
+              Write-Host "Results folder: $results"
+              foreach ($mode in 0, 1) {
+                  $log = Join-Path $results "convnext-$mode.log"
+                  & cmd.exe /d /c "trellmo-convnext-bench.exe $mode 2>&1" | Tee-Object -FilePath $log
+                  if ($LASTEXITCODE -ne 0) { throw "ConvNeXt mode $mode failed. See $log." }
+              }
+              $timings = Get-Content -Raw -LiteralPath (Join-Path $results 'convnext-1.log')
+              $wall = Get-Content -Raw -LiteralPath (Join-Path $results 'convnext-0.log')
+              $unprofiledHash = [regex]::Match($wall, 'Output fingerprint: ([a-f0-9]+)').Groups[1].Value
+              $profiledHash = [regex]::Match($timings, 'Output fingerprint: ([a-f0-9]+)').Groups[1].Value
+              if (-not $unprofiledHash -or $unprofiledHash -ne $profiledHash) {
+                  Write-Warning 'The profiling and wall-time outputs produced different fingerprints.'
+              }
+
+              $rows = foreach ($match in [regex]::Matches($timings, '(?m)^(.+?):\s+(\d+) x [\d.eE+\-]+ us = ([\d.eE+\-]+) us')) {
+                  $name = $match.Groups[1].Value
+                  $family = 'Other'
+                  if ($name -match '\bGET_ROWS\b') { $family = 'Feature gather' }
+                  elseif ($name -match '\bMUL_MAT(?:_ID)?(?:_VEC)?\b') { $family = 'Matrix multiply' }
+                  elseif ($name -match '\b(CONT|CPY|CONCAT|DUP)\b') { $family = 'Copy or concatenate' }
+                  [pscustomobject]@{
+                      Family = $family
+                      Operator = $name
+                      Groups = [int]$match.Groups[2].Value
+                      GPUms = [double]::Parse($match.Groups[3].Value, [Globalization.CultureInfo]::InvariantCulture) / 1000
+                  }
+              }
+              if (-not $rows) { throw 'No operator timestamps found in convnext-1.log.' }
+              $rows | Export-Csv -NoTypeInformation -LiteralPath (Join-Path $results 'convnext-operators.csv')
+              $summary = $rows | Group-Object Family | ForEach-Object {
+                  [pscustomobject]@{ Family = $_.Name; GPUms = [math]::Round(($_.Group | Measure-Object GPUms -Sum).Sum, 3) }
+              } | Sort-Object GPUms -Descending
+              $summary | Export-Csv -NoTypeInformation -LiteralPath (Join-Path $results 'convnext-summary.csv')
+              $summary | Format-Table -AutoSize
+          } finally {
+              Pop-Location
+              Write-Host "Results folder: $results"
+              Invoke-Item -LiteralPath $results
+          }
+          BENCH_FILE
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_PREFIX_PATH="$(cygpath -m /clang64)" \
+            -DSPIRV-Headers_DIR="$(cygpath -m /clang64/share/cmake/SPIRV-Headers)" \
+            -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target trellmo-convnext-bench --parallel 2
+          mkdir package
+          cp build/trellmo-convnext-bench.exe Run-ConvNeXt-Profile.cmd Run-ConvNeXt-Profile.ps1 ggml/LICENSE package/
+          for dll in libc++.dll libunwind.dll libwinpthread-1.dll; do
+            if test -f "/clang64/bin/$dll"; then cp "/clang64/bin/$dll" package/; fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO-Vulkan-ConvNeXt
+          path: package/
+          if-no-files-found: error
