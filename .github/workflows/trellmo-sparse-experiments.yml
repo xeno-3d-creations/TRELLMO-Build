@@ -1504,13 +1504,13 @@ jobs:
               return text.replace(old,new,1)
           
           header = Path('src/thirdparty/ggml/include/ggml-vulkan.h')
-          s = header.read_text()
+          s = header.read_text(encoding='utf-8')
           a = 'GGML_BACKEND_API void ggml_backend_vk_set_paced_submissions(ggml_backend_t backend, bool enabled);'
           s = once(s,a,a+'\nGGML_BACKEND_API void ggml_backend_vk_profile_sparse_ops(ggml_backend_t backend, bool enabled);')
           header.write_text(s,encoding='utf-8',newline='\n')
           
           vk = Path('src/thirdparty/ggml/src/ggml-vulkan/ggml-vulkan.cpp')
-          s = vk.read_text()
+          s = vk.read_text(encoding='utf-8')
           a = '    bool paced_submissions = true;'
           s = once(s,a,a+'''
               bool trellmo_profile_ops = false;
@@ -1594,7 +1594,7 @@ jobs:
           vk.write_text(s,encoding='utf-8',newline='\n')
           
           cli = Path('src/src/trellis_cli.cpp')
-          s = cli.read_text()
+          s = cli.read_text(encoding='utf-8')
           start = s.index('int trellis_run_mv(')
           end = s.index('int trellis_run(',start)
           b = s[start:end]
@@ -1609,7 +1609,7 @@ jobs:
           cli.write_text(s[:start]+b+s[end:],encoding='utf-8',newline='\n')
           
           dit = Path('src/src/dit.cpp')
-          s = dit.read_text()
+          s = dit.read_text(encoding='utf-8')
           a = '        static const bool fa_fast = std::getenv("TRELLIS_FA_FAST") != nullptr;'
           s = once(s,a,'''        static const bool fa_fast = [] {
                       const bool enabled = std::getenv("TRELLIS_FA_FAST") != nullptr;
