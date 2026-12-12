@@ -1,4 +1,4 @@
-name: TRELLMO Vulkan timing diagnostic
+name: TRELLMO current Front Detail Vulkan timing
 on:
   workflow_dispatch:
   push:
@@ -1294,6 +1294,136 @@ jobs:
           python recovery/patches/apply_recovery.py src
           python repair/patch_trellmo.py src
           python repair/patch_mv.py src recovery
+          cat > repair/patch_front_detail.py <<'PYFRONT'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1])
+          def once(s,a,b):
+              if s.count(a)!=1: raise RuntimeError("Expected exactly one anchor: "+a[:100]+" found "+str(s.count(a)))
+              return s.replace(a,b,1)
+          h=root/'include/pixal3d_cond.h'
+          g=root/'src/pixal3d_cond_gpu.cpp'
+          c=root/'src/trellis_cli.cpp'
+          hs=h.read_text(encoding='utf-8')
+          hs=once(hs,'    int naf_block_chunk = 0;', '    int naf_block_chunk = 0;\n    bool trellmo_front_detail = false;')
+          cs=c.read_text(encoding='utf-8')
+          # Only the HR geometry call, never LR, texture or single-view.
+          a='          c = trellis::pixal3d_cond_slat_gpu(dino, naf, views1024, prm, nullptr, &shc);'
+          if cs.count(a)!=2: raise RuntimeError('Unexpected HR/texture call count: '+str(cs.count(a)))
+          cs=cs.replace(a,'''          const char* front_detail_setting = getenv("TRELLMO_MV_FRONT_DETAIL");
+                    prm.trellmo_front_detail = cfg.pixal3d_weights == "mv" && views1024.size() >= 4 &&
+                        (!front_detail_setting || std::string(front_detail_setting) != "0");
+          '''+a,1)
+          gs=g.read_text(encoding='utf-8')
+          gs='#include "trellmo_front_detail.h"\n'+gs
+          a=gs.index('static Pixal3dCond cond_slat_gpu_chunked(')
+          b=gs.index('Pixal3dCond pixal3d_cond_slat_gpu(',a)
+          part=gs[a:b]
+          part=once(part,'    mv_calc_mats(c2w_flat.data(), V, distance0, calc);',r'''    mv_calc_mats(c2w_flat.data(), V, distance0, calc);
+              std::vector<unsigned char> front_detail;
+              if (prm.trellmo_front_detail && sparse && V >= 4 && R >= 32 && R <= 96 &&
+                  std::isfinite(prm.mesh_scale) && prm.mesh_scale > 0) {
+                  Camera cam{};
+                  cam.has_c2w = true; cam.mesh_scale = prm.mesh_scale; cam.fov_x = views[0].fov_x;
+                  std::memcpy(cam.c2w, calc.data(), 16*sizeof(float));
+                  std::vector<float> pix, norm;
+                  std::vector<uint8_t> valid;
+                  proj_grid_project(R, R, cam, pix, norm, valid);
+                  double m[16], inv[16];
+                  for (int k=0;k<16;++k) m[k]=cam.c2w[k];
+                  if (mat4_inverse_d(m, inv)) {
+                      std::vector<trellmo_front_detail::Point> points;
+                      points.reserve(sel.size());
+                      const float step = 1.0f / ((R-1)*prm.mesh_scale);
+                      for (auto id:sel) {
+                          const int ix=id/(R*R), iy=(id/R)%R, iz=id%R;
+                          const double x=(-1.0+2.0*ix/(R-1))/(2.0*prm.mesh_scale);
+                          const double y=-(-1.0+2.0*iz/(R-1))/(2.0*prm.mesh_scale);
+                          const double z=(-1.0+2.0*iy/(R-1))/(2.0*prm.mesh_scale);
+                          const float depth=(float)-(inv[8]*x+inv[9]*y+inv[10]*z+inv[11]);
+                          points.push_back({pix[2*(size_t)id],pix[2*(size_t)id+1],depth,valid[(size_t)id]!=0});
+                      }
+                      front_detail=trellmo_front_detail::select(points,R,step);
+                      size_t n=0; for(auto f:front_detail) n+=f!=0;
+                      printf("      [TRELLMO FRONT DETAIL] HR geometry: %zu/%zu front-visible interior tokens; local front weight 1.5; global unchanged\n", n,front_detail.size());
+                  }
+              }''')
+          part=once(part,'        for (GKind& k : gk) k = GKind{};',r'''        // Reweight existing bilinear taps only. The outer inv_v is unchanged.
+                  // All views still contribute; each selected token's weights sum to one.
+                  if (front_detail.size()==(size_t)NT) {
+                      const float factor = trellmo_front_detail::tap_factor(V,v);
+                      for (size_t j=0;j<front_detail.size();++j) if(front_detail[j])
+                          for(int t=0;t<4;++t) { w_lr[t][j]*=factor; w_hr[t][j]*=factor; }
+                  }
+                  for (GKind& k : gk) k = GKind{};''')
+          gs=gs[:a]+part+gs[b:]
+          for p,data in [(h,hs),(g,gs),(c,cs)]:p.write_text(data,encoding='utf-8',newline='\n')
+          print('Front-detail patch applied to chunked HR shape conditioning only.')
+          PYFRONT
+          cat > repair/trellmo_front_detail.h <<'HFRONT'
+          #pragma once
+          #include <vector>
+          #include <cmath>
+          #include <algorithm>
+          #include <limits>
+          namespace trellmo_front_detail {
+          struct Point {float x,y,depth; bool valid;};
+          inline float tap_factor(int views,int view) {
+              return views*(view==0?1.5f:1.0f)/(views+0.5f);
+          }
+          // Coarse depth-buffer approximation, not exact mesh visibility. Keep silhouette
+          // edge bins, depth discontinuities and occluded tokens on the original average.
+          inline std::vector<unsigned char> select(const std::vector<Point>& p,int R,float step) {
+              std::vector<unsigned char> out(p.size(),0);
+              if(R<3 || R>96 || !std::isfinite(step) || step<=0) return out;
+              const float inf=std::numeric_limits<float>::infinity();
+              std::vector<float> depth((size_t)R*R,inf);
+              auto bin=[&](const Point& q)->int {
+                  if(!q.valid || !std::isfinite(q.x)||!std::isfinite(q.y)||!std::isfinite(q.depth)||
+                     q.depth<=0 || q.x<0 || q.y<0 || q.x>=R || q.y>=R) return -1;
+                  return (int)q.y*R+(int)q.x;
+              };
+              for(const auto& q:p){int b=bin(q);if(b>=0) depth[b]=std::min(depth[b],q.depth);}
+              for(size_t i=0;i<p.size();++i){
+                  int b=bin(p[i]); if(b<0) continue;
+                  int x=b%R,y=b/R;
+                  if(x==0||x==R-1||y==0||y==R-1||p[i].depth-depth[b]>0.75f*step) continue;
+                  bool interior=true;
+                  for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx){
+                      float d=depth[(y+dy)*R+x+dx];
+                      if(!std::isfinite(d)||std::fabs(d-depth[b])>3.0f*step) interior=false;
+                  }
+                  out[i]=interior?1:0;
+              }
+              return out;
+          }
+          }
+          HFRONT
+          cat > repair/test_front_detail.cpp <<'TFRONT'
+          #include "trellmo_front_detail.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){
+              using namespace trellmo_front_detail;
+              std::vector<Point> p;
+              for(int y=1;y<=5;++y)for(int x=1;x<=5;++x)p.push_back({float(x),float(y),2.f,true});
+              p.push_back({3.f,3.f,3.f,true});
+              p.push_back({3.f,3.f,2.f,false});
+              auto m=select(p,7,.1f);
+              int n=0;for(auto v:m)n+=v;
+              assert(n==9 && m[12] && !m[0] && !m[25] && !m[26]);
+              for(int V=4;V<=10;++V){
+                  float sum=0;for(int i=0;i<V;++i)sum+=tap_factor(V,i)/V;
+                  assert(std::fabs(sum-1.f)<1e-6f);
+                  assert(tap_factor(V,0)>1.f && tap_factor(V,1)<1.f);
+              }
+              p[12].depth=1.f;
+              m=select(p,7,.1f);assert(!m[12]);
+              puts("Front detail CPU tests passed");
+          }
+          TFRONT
+          cp repair/trellmo_front_detail.h src/include/
+          python repair/patch_front_detail.py src
           # Same Windows portability corrections as the verified recovery workflow.
           python - <<'PYPORT'
           from pathlib import Path
@@ -1314,6 +1444,8 @@ jobs:
           python repair/test_patch.py
           clang++ -std=c++17 -O2 -I src/include repair/test_matte.cpp -o matte_test.exe
           ./matte_test.exe
+          clang++ -std=c++17 -O2 -I src/include repair/test_front_detail.cpp -o front_detail_test.exe
+          ./front_detail_test.exe
           clang++ -std=c++17 -O2 recovery/tests/checkpoint_test.cpp -o checkpoint_test.exe
           ./checkpoint_test.exe checkpoint-test-data
       - name: Compile native Windows Vulkan server
@@ -1373,16 +1505,17 @@ jobs:
           $files = Get-ChildItem candidate -File | ForEach-Object {
               @{name=$_.Name; sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
           }
-          $manifest = @{state='COMPILED_NOT_GPU_TESTED';build='native-mv-consistency-lr-fallback-upstream-14210503';nativeSource='142105033299568be2e889f55a4f36cef3723e7b';ggmlSource='737e88f25d4f62254f3b7a726fd9663036cc94da';files=@($files)}
+          $manifest = @{state='COMPILED_NOT_GPU_TESTED';build='native-mv-front-detail-candidate-14210503';nativeSource='142105033299568be2e889f55a4f36cef3723e7b';ggmlSource='737e88f25d4f62254f3b7a726fd9663036cc94da';files=@($files)}
           $manifest | ConvertTo-Json -Depth 4 | Set-Content candidate/BUILD_MANIFEST.json
           @'
-          TIMING DIAGNOSTIC CANDIDATE, NOT AN INSTALLER OR PERFORMANCE FIX.
+          NEWLY COMPILED CANDIDATE, NOT AN INSTALLER.
           The existing TRELLMO launcher, security approval, and app remain unchanged.
           No model weights or app executables are included.
           Apply your original protected-launcher approval/signing procedure before installing.
           Windows build and CPU branch checks do not prove Intel GPU inference or geometry quality.
           A 512 budget fallback uses the existing 1024 texture flow with retained 512 shape latents.
           MV matte guard is conservative and experimental; TRELLMO_MV_MATTE_GUARD=0 disables it.
+          Experimental HR shape front-visible interior feature weighting only; TRELLMO_MV_FRONT_DETAIL=0 restores original weighting.
           '@ | Set-Content candidate/READ_BEFORE_INSTALL.txt
       - name: Upload compiled native runtime
         uses: actions/upload-artifact@v4
