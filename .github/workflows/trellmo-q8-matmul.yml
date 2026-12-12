@@ -1,0 +1,216 @@
+name: TRELLMO Vulkan Q8 matmul benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/vulkan-fa-bench]
+    paths: [.github/workflows/trellmo-q8-matmul.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+            mingw-w64-clang-x86_64-vulkan-headers
+            mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-shaderc
+            mingw-w64-clang-x86_64-spirv-headers
+            mingw-w64-clang-x86_64-spirv-tools
+            mingw-w64-clang-x86_64-glslang
+      - name: Build the pinned Vulkan backend and benchmark
+        shell: msys2 {0}
+        run: |
+          set -euxo pipefail
+          git init ggml
+          git -C ggml fetch --depth 1 https://github.com/pwilkin/ggml.git 737e88f25d4f62254f3b7a726fd9663036cc94da
+          git -C ggml checkout --detach FETCH_HEAD
+          cat > bench.cpp <<'BENCH_FILE'
+          #include "ggml.h"
+          #include "ggml-alloc.h"
+          #include "ggml-backend.h"
+          #include "ggml-vulkan.h"
+          #include <algorithm>
+          #include <chrono>
+          #include <cmath>
+          #include <cstdlib>
+          #include <fstream>
+          #include <iostream>
+          #include <random>
+          #include <stdexcept>
+          #include <vector>
+
+          struct Shape { int m, n, k; };
+          struct Result { double ms; std::vector<float> output; };
+
+          Result run(ggml_backend_t backend, Shape shape, int columns, bool use_integer,
+                     const std::vector<uint8_t> & weights, const std::vector<float> & input) {
+              if (_putenv(use_integer ? "TRELLMO_BENCH_DISABLE_INTEGER=0" : "TRELLMO_BENCH_DISABLE_INTEGER=1") != 0) {
+                  throw std::runtime_error("Cannot set benchmark mode");
+              }
+              auto * ctx = ggml_init({1024 * 1024, nullptr, true});
+              if (!ctx) throw std::runtime_error("Cannot allocate graph metadata");
+              auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, shape.k, shape.m);
+              auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, shape.k, columns);
+              auto * out = ggml_mul_mat(ctx, w, x);
+              if (!ggml_backend_supports_op(backend, out)) throw std::runtime_error("Vulkan cannot run this matmul");
+              auto * graph = ggml_new_graph(ctx);
+              ggml_build_forward_expand(graph, out);
+              auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+              if (!buffer) throw std::runtime_error("Cannot allocate GPU tensors");
+              ggml_backend_tensor_set(w, weights.data(), 0, ggml_nbytes(w));
+              ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+              std::vector<double> elapsed;
+              for (int i = 0; i < 4; ++i) {
+                  auto start = std::chrono::steady_clock::now();
+                  if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("Matmul failed");
+                  ggml_backend_synchronize(backend);
+                  if (i) elapsed.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+              }
+              std::sort(elapsed.begin(), elapsed.end());
+              Result result{elapsed[1], std::vector<float>(size_t(shape.m) * shape.n)};
+              ggml_backend_tensor_get(out, result.output.data(), 0, result.output.size() * sizeof(float));
+              ggml_backend_buffer_free(buffer);
+              ggml_free(ctx);
+              return result;
+          }
+
+          int main(int argc, char ** argv) {
+              try {
+                  if (argc != 3) throw std::runtime_error("Expected Vulkan GPU index and test shape index");
+                  const size_t gpu = std::stoul(argv[1]), index = std::stoul(argv[2]);
+                  const Shape shapes[] = {{8192,2311,1536}, {1536,2311,8192}, {4608,6933,1536}};
+                  if (gpu >= size_t(ggml_backend_vk_get_device_count()) || index >= 3) throw std::runtime_error("Invalid GPU or shape");
+                  const auto s = shapes[index];
+                  const int padded = (s.n + 3) & ~3;
+                  auto backend = ggml_backend_vk_init(gpu);
+                  if (!backend) throw std::runtime_error("Cannot initialize Vulkan");
+                  std::mt19937 rng(42);
+                  auto sample = [&]() { return float(int(rng() % 2001) - 1000) / 1000; };
+                  std::vector<uint8_t> weights(ggml_row_size(GGML_TYPE_Q8_0, s.k) * s.m);
+                  {
+                      std::vector<float> raw(size_t(s.k) * s.m);
+                      std::generate(raw.begin(), raw.end(), sample);
+                      if (ggml_quantize_chunk(GGML_TYPE_Q8_0, raw.data(), weights.data(), 0, s.m, s.k, nullptr) != weights.size()) {
+                          throw std::runtime_error("Unexpected weight size");
+                      }
+                  }
+                  std::vector<float> input(size_t(s.k) * padded, 0.f);
+                  std::generate_n(input.begin(), size_t(s.n) * s.k, sample);
+                  const auto measure = [&](const char * label, int n, bool integer) {
+                      std::cout << label << " m=" << s.m << " n=" << n << " k=" << s.k << std::endl;
+                      auto result = run(backend, s, n, integer, weights, input);
+                      std::cout << "Median " << result.ms << " ms" << std::endl;
+                      return result;
+                  };
+                  std::ofstream csv("q8-matmul-" + std::to_string(index) + ".csv");
+                  if (!csv) throw std::runtime_error("Cannot create results CSV");
+                  csv << "m,n,k,padded_n,mode,median_ms,relative_l2,max_abs_error,status\n";
+                  const auto baseline = measure("baseline", s.n, true);
+                  const auto compare = [&](const char * label, const Result & r) {
+                      double error = 0, denom = 0, max_error = 0;
+                      bool finite = true;
+                      for (size_t i = 0; i < r.output.size(); ++i) {
+                          double delta = double(r.output[i]) - baseline.output[i];
+                          finite &= std::isfinite(delta);
+                          error += delta * delta;
+                          denom += double(baseline.output[i]) * baseline.output[i];
+                          max_error = std::max(max_error, std::abs(delta));
+                      }
+                      double relative = std::sqrt(error / denom);
+                      csv << s.m << ',' << s.n << ',' << s.k << ',' << padded << ',' << label << ',' << r.ms
+                          << ',' << relative << ',' << max_error << ',' << (finite && relative <= 0.02 ? "passed" : "failed") << std::endl;
+                  };
+                  compare("baseline", baseline);
+                  compare("padded-float", measure("padded-float", padded, false));
+                  compare("padded-auto", measure("padded-auto", padded, true));
+                  compare("padded-auto-repeat", measure("padded-auto-repeat", padded, true));
+                  compare("baseline-repeat", measure("baseline-repeat", s.n, true));
+                  ggml_backend_free(backend);
+                  ggml_quantize_free();
+                  return 0;
+              } catch (const std::exception & e) {
+                  std::cerr << e.what() << std::endl;
+                  return 1;
+              }
+          }
+          BENCH_FILE
+          cat > patch.py <<'BENCH_FILE'
+          from pathlib import Path
+
+          path = Path("ggml/src/ggml-vulkan/ggml-vulkan.cpp")
+          source = path.read_text()
+          anchor = "    // Check for mmq first\n"
+          assert source.count(anchor) >= 1
+          where = source.index("    bool quantize_y = ctx->device->integer_dot_product")
+          assert source.index(anchor, where) > where
+          position = source.index(anchor, where)
+          source = source[:position] + """    const char * bench_disable_integer = std::getenv("TRELLMO_BENCH_DISABLE_INTEGER");
+              if (bench_disable_integer && bench_disable_integer[0] == '1') {
+                  quantize_y = false;
+              }
+
+          """ + source[position:]
+          anchor = "    const bool qx_needs_dequant = mmp == nullptr || x_non_contig;"
+          position = source.index(anchor, where)
+          source = source[:position] + """    if (bench_disable_integer) {
+                  fprintf(stderr, "[Q8 bench] m=%llu n=%llu k=%llu activation=%s\\n",
+                          (unsigned long long) ne01, (unsigned long long) ne11, (unsigned long long) ne10,
+                          quantize_y ? "packed-Q8_1" : "float");
+              }
+
+          """ + source[position:]
+          path.write_text(source)
+          BENCH_FILE
+          cat > CMakeLists.txt <<'BENCH_FILE'
+          cmake_minimum_required(VERSION 3.16)
+          project(trellmo_fa_bench LANGUAGES C CXX)
+          add_subdirectory(ggml)
+          add_executable(trellmo-q8-bench bench.cpp)
+          target_compile_features(trellmo-q8-bench PRIVATE cxx_std_17)
+          target_link_libraries(trellmo-q8-bench PRIVATE ggml ggml-vulkan)
+          BENCH_FILE
+          cat > Run-Q8-Matmul.cmd <<'BENCH_FILE'
+          @echo off
+          setlocal
+          pushd "%~dp0" || exit /b 1
+          echo Results folder: %CD%
+          echo Close TRELLMO before testing. This uses Vulkan GPU 0 and synthetic Q8 inputs.
+          set "GGML_VK_PERF_LOGGER="
+          for %%I in (0 1 2) do (
+              echo Running shape %%I
+              powershell.exe -NoProfile -Command "& cmd.exe /d /c 'trellmo-q8-bench.exe 0 %%I 2>&1' | Tee-Object -FilePath 'q8-matmul-%%I.log'; exit $LASTEXITCODE"
+              if errorlevel 1 echo Shape %%I failed. See q8-matmul-%%I.log.
+          )
+          echo Results folder: %CD%
+          start "" explorer.exe "%CD%"
+          popd
+          pause
+          BENCH_FILE
+          python patch.py
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_PREFIX_PATH="$(cygpath -m /clang64)" \
+            -DSPIRV-Headers_DIR="$(cygpath -m /clang64/share/cmake/SPIRV-Headers)" \
+            -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target trellmo-q8-bench --parallel 2
+          mkdir package
+          cp build/trellmo-q8-bench.exe Run-Q8-Matmul.cmd ggml/LICENSE package/
+          for dll in libc++.dll libunwind.dll libwinpthread-1.dll; do
+            if test -f "/clang64/bin/$dll"; then cp "/clang64/bin/$dll" package/; fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO-Vulkan-Q8-Matmul
+          path: package/
+          if-no-files-found: error
