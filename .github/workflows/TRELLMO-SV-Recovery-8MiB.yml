@@ -887,12 +887,15 @@ jobs:
           save(root/"src/trellmo_stage_snapshot.h",snap)
           save(here/"trellmo_stage_snapshot.h",snap)
           
-          # Only SV requests receive checkpoint scopes; MV geometry/conditioning remains exactly
-          # the existing Front-Detail workflow (apart from restoring global 8/8 MiB pacing).
+          # Only SV receives the additional named stages; existing MV HR scope/guard remains intact.
+          # MV geometry/conditioning is unchanged apart from restoring global 8/8 MiB pacing.
           c=root/"src/trellis_cli.cpp"; s=load(c)
           s=once(s,'#include "trellmo_checkpoint.h"','#include "trellmo_checkpoint.h"\n#include "trellmo_stage_snapshot.h"')
-          s=once(s,'const bool use_checkpoint = hr_refinement && cfg.pixal3d_weights == "sv"','const bool use_checkpoint = cfg.pixal3d_weights == "sv"')
-          s=once(s,"    trellmo_recovery::Stage checkpoint(use_checkpoint, fp.value, sp.steps);","    trellmo_recovery::Stage checkpoint(use_checkpoint, fp.value, sp.steps, hr_refinement ? \"shape-hr\" : \"shape-lr\");")
+          # patch_mv.py already broadened the original HR guard to both families.
+          s=once(s,'const bool use_checkpoint = hr_refinement && !trellmo_recovery::job_dir.empty()',
+                     'const bool use_checkpoint = (hr_refinement || cfg.pixal3d_weights == "sv") && !trellmo_recovery::job_dir.empty()')
+          s=once(s,"    trellmo_recovery::Stage checkpoint(use_checkpoint, fp.value, sp.steps);",
+                     '    trellmo_recovery::Stage checkpoint(use_checkpoint, fp.value, sp.steps, cfg.pixal3d_weights == "sv" ? (hr_refinement ? "shape-hr" : "shape-lr") : "hr");')
           a=s.index("int trellis_run_mv(const trellis::TrellisParams& cfg) {"); b=s.index("int trellis_run(",a)
           part=s[a:b]
           part=once(part,"        vector<float> z = trellis::sample_flow(fwd, noise(8*4096), c.global.data(), neg_g.data(), c.proj.data(), neg_p.data(), sp);",'''        vector<float> ss_noise=noise(8*4096);
@@ -950,7 +953,7 @@ jobs:
               const int RES = hr_res;''',r'''    const bool geometry_saved=sv_checkpoint && trellmo_recovery::save_snapshot("geometry",geometry_io);
               // Fresh Vulkan process at the geometry/texture boundary, not a driver reset.
               // Only request this after an immutable completed geometry checkpoint exists.
-              if(geometry_saved && do_tex && !trellmo_recovery::replaying)
+              if(geometry_saved && do_tex)
                   throw std::runtime_error("TRELLMO_SV_PLANNED_RECYCLE_V2");
               }
               const int N = (int)shc.size();
@@ -996,7 +999,10 @@ jobs:
           # Preserve exact prepared SV input/camera result for retry; no second MoGe inference.
           server=root/"src/trellis-server.cpp";s=load(server)
           scope='trellmo_recovery::RequestScope checkpoint_scope(p.fixed_seed ? req.get_header_value("X-TRELLMO-Checkpoint") : std::string{}, req.get_header_value("X-TRELLMO-Checkpoint-Replay") == "1");'
-          s=once(s,"            "+scope+"\n","")
+          # The MV patch also inserted an identical scope. Match the SV sampler log
+          # immediately after the old SV scope rather than touching the MV handler.
+          s=once(s,"            "+scope+"\n"+'            fprintf(stderr, "[trellis-server] sampler steps:',
+                     '            fprintf(stderr, "[trellis-server] sampler steps:')
           s=once(s,'''            const std::string cropped = (view_dir / "input.png").string();
                       std::string err;
                       bool staged = write_file_bytes(raw, image.content);''','''            const std::string cropped = (view_dir / "input.png").string();
