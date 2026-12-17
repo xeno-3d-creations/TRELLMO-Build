@@ -1050,9 +1050,12 @@ jobs:
           \t\t\tset("seed", strconv.FormatUint(uint64(n),10))
           \t\t}
           \t\tdel("advanced")''')
-          s=once(s,'\tmanager := &nativeManager{native: native, dir: dir, args: pass, env: env}','''\tscratchRoot, releaseScratch, e := newSessionScratch(dir)
+          s=once(s,'\tcheckpointRoot, e := os.MkdirTemp(dir, "active-checkpoints-")','''\t// Keep native scratch and checkpoint paths short even with deeply nested installs.
+          \tscratchRoot, releaseScratch, e := newSessionScratch(dir)
           \tif e != nil { return e }
           \tdefer releaseScratch()
+          \tcheckpointRoot, e := os.MkdirTemp(scratchRoot, "ck-")''')
+          s=once(s,'\tmanager := &nativeManager{native: native, dir: dir, args: pass, env: env}','''\tlog.Printf("[TRELLMO CLEAN] owned local scratch=%s; checkpoints=%s", scratchRoot, checkpointRoot)
           \tmanager := &nativeManager{native: native, dir: dir, args: pass, env: env, scratchRoot: scratchRoot}''')
           s=once(s,'[]string{"runtime-XENO-Pixal512", "runtime-XENO-SV", "runtime-XENO-R8", "runtime"}','[]string{"runtime-XENO-SV", "runtime-XENO-Pixal512", "runtime-XENO-R8", "runtime"}')
           s=once(s,'automatic device reinitialization; one checkpoint recovery for explicitly seeded SV requests','8 nodes / 8 MiB global pacing; named SV sampler and stage checkpoints; planned geometry-boundary recycle plus one device-loss retry')
@@ -1132,6 +1135,7 @@ jobs:
               return nil,fmt.Errorf("unexpected SV recovery state")
           }
           '''
+          s=once(s,"retiring lost Vulkan device and waiting for worker exit","retiring native worker and waiting for confirmed exit")
           save(r,s)
           
           # Windows-owned disposable scratch only. An exclusive OS lock protects other
@@ -1146,6 +1150,7 @@ jobs:
               "path/filepath"
               "strings"
               "syscall"
+              "unicode/utf16"
           )
           const scratchMagic="TRELLMO owned disposable worker scratch v1"
           func scratchLock(path string, create bool)(*os.File,error){
@@ -1156,11 +1161,18 @@ jobs:
               return os.NewFile(uintptr(h),path),nil
           }
           func newSessionScratch(dir string)(string,func(),error){
-              root:=filepath.Join(dir,"trellmo-owned-worker-scratch-v1")
-              if e:=os.MkdirAll(root,0700);e!=nil{return "",nil,e}
-              realDir,e:=filepath.EvalSymlinks(dir);if e!=nil{return "",nil,e}
+              // Use the per-user local temp directory, not the installation directory.
+              // MinGW std::filesystem and Win32 APIs may still enforce MAX_PATH.
+              local,e:=os.UserCacheDir();if e!=nil{return "",nil,e}
+              base:=filepath.Join(local,"Temp")
+              if e=os.MkdirAll(base,0700);e!=nil{return "",nil,e}
+              realDir,e:=filepath.EvalSymlinks(base);if e!=nil{return "",nil,e}
+              root:=filepath.Join(realDir,"TRELLMO-tmp-v2")
+              // Reserve ample headroom for worker, request and nested camera paths.
+              if len(utf16.Encode([]rune(root)))>100{return "",nil,fmt.Errorf("TRELLMO local scratch path is too long: %s",root)}
+              if e=os.MkdirAll(root,0700);e!=nil{return "",nil,e}
               realRoot,e:=filepath.EvalSymlinks(root);if e!=nil{return "",nil,e}
-              if !strings.EqualFold(realRoot,filepath.Join(realDir,filepath.Base(root))){return "",nil,fmt.Errorf("scratch root redirects outside expected runtime")}
+              if !strings.EqualFold(realRoot,root){return "",nil,fmt.Errorf("scratch root redirects outside expected local temp directory")}
               entries,e:=os.ReadDir(root);if e!=nil{return "",nil,e}
               for _,entry:=range entries {
                   if !entry.IsDir()||!strings.HasPrefix(entry.Name(),"session-"){continue}
