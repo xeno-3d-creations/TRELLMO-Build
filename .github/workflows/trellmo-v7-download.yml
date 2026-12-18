@@ -1,0 +1,72 @@
+name: Package compiled TRELLMO V7 updater
+on:
+  workflow_dispatch:
+  push:
+    branches: [trellmo-v7-download]
+    paths: ['.github/workflows/trellmo-v7-download.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: TRELLMO-Native-Candidate-V7-Windows
+          path: native
+          run-id: 50361656130
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify and package original compiled binaries
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import gzip, hashlib, io, struct, zipfile
+          from pathlib import Path
+          parts=sorted(Path('delivery-v7').glob('stub-part-*.bin'))
+          assert len(parts)==38
+          stub=gzip.decompress(b''.join(p.read_bytes() for p in parts))
+          def verify(b,expected):
+              assert hashlib.sha256(b).hexdigest()==expected
+          verify(stub,'f007d8955307c333ae91a8dd43b216bdc39d7b003882eaf37a900d3ab8f56381')
+          targets={'libc++.dll':'963d8f45e3c3fbce647187b6a21ea92d1384e9af14731bf5ef0ce59c1a19874b','trellis-server-native.exe':'9c6fb8ab2cac80c9b67b853d754acfa943580e9ee8559478eddf3d699b4e8889'}
+          mem=io.BytesIO()
+          with zipfile.ZipFile(mem,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              for n,h in targets.items():
+                  b=(Path('native')/n).read_bytes()
+                  verify(b,h)
+                  info=zipfile.ZipInfo(n,(2026,12,18,18,39,58))
+                  info.create_system=3
+                  info.external_attr=2175008768
+                  z.writestr(info,b,compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
+          data=mem.getvalue()
+          updater=stub+data+b'TRELLMO_UPDATE01'+struct.pack('<Q',len(data))
+          with zipfile.ZipFile(io.BytesIO(data)) as z:
+              assert z.testzip() is None
+              for n,h in targets.items():verify(z.read(n),h)
+          Path('release').mkdir()
+          Path('release/TRELLMO.exe').write_bytes(updater)
+          with zipfile.ZipFile('TRELLMO_NATIVE_V7_WINDOWS.zip','w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              z.write('release/TRELLMO.exe','TRELLMO.exe')
+              for p in sorted((Path('native')/'licenses').glob('*.txt')):
+                  z.write(p,'licenses/'+p.name)
+          with zipfile.ZipFile('TRELLMO_NATIVE_V7_WINDOWS.zip') as z:
+              assert z.testzip() is None
+              assert z.read('TRELLMO.exe')==updater
+          print('Verified the exact compiled updater stub and native runtime binaries.')
+          print('Updater SHA256:',hashlib.sha256(updater).hexdigest())
+          PY
+      - name: Upload downloadable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: TRELLMO_NATIVE_V7_WINDOWS
+          path: TRELLMO_NATIVE_V7_WINDOWS.zip
+          retention-days: 30
+          if-no-files-found: error
+      - name: Publish authorized compiled download
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create trellmo-native-v7-windows-20261218 TRELLMO_NATIVE_V7_WINDOWS.zip --target "$GITHUB_SHA" --title "TRELLMO Native V7 Windows candidate" --notes "Compiled updater using the native Windows build from run 50361656130. Close TRELLMO, extract to Downloads and run TRELLMO.exe outside the project folder. Existing protected core and models are not included. Intel Vulkan generation performance and camera quality are not hardware validated." --prerelease
